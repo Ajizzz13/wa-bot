@@ -90,7 +90,7 @@ impl Command for Help {
                  ────────────────\n\
                  • `/yt <link>` — Video YouTube\n\
                  • `/ytmp3 <link>` — Audio YouTube\n\
-                 • `/tt <link>` — Video TikTok\n\
+                 • `/tt <link>` — Foto/video TikTok\n\
                  • `/ig <link>` — Foto/video Instagram\n\
                  • `/fb <link>` — Video Facebook\n\n\
                  *CREATIVE*\n\

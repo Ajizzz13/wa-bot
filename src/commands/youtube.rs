@@ -9,6 +9,7 @@ pub struct Youtube;
 
 const ANDROID_UA: &str = "com.google.android.youtube/21.26.364 (Linux; U; Android 11) gzip";
 const MAX_VIDEO_BYTES: u64 = 60 * 1024 * 1024; // 60 MB batas WhatsApp
+const MAX_AUDIO_BYTES: u64 = 30 * 1024 * 1024; // 30 MB batas audio
 
 pub fn extract_video_id(url: &str) -> Option<String> {
     let url = url.trim();
@@ -36,9 +37,7 @@ pub fn extract_video_id(url: &str) -> Option<String> {
     None
 }
 
-pub fn download_native_innertube(video_id: &str) -> Result<(String, Vec<u8>), String> {
-    let agent: ureq::Agent = ureq::config::Config::builder().build().into();
-
+fn fetch_innertube_player(agent: &ureq::Agent, video_id: &str) -> Result<(String, Value), String> {
     let payload = serde_json::json!({
         "videoId": video_id,
         "context": {
@@ -92,6 +91,13 @@ pub fn download_native_innertube(video_id: &str) -> Result<(String, Vec<u8>), St
         .unwrap_or("YouTube Video")
         .to_string();
 
+    Ok((title, json_val))
+}
+
+pub fn download_native_innertube(video_id: &str) -> Result<(String, Vec<u8>), String> {
+    let agent: ureq::Agent = ureq::config::Config::builder().build().into();
+    let (title, json_val) = fetch_innertube_player(&agent, video_id)?;
+
     let formats = json_val
         .get("streamingData")
         .and_then(|s| s.get("formats"))
@@ -139,6 +145,77 @@ pub fn download_native_innertube(video_id: &str) -> Result<(String, Vec<u8>), St
     Ok((title, bytes))
 }
 
+/// Pilih URL stream audio-only terbaik dari `adaptiveFormats`.
+/// Prioritas: `audio/mp4` (AAC) dengan bitrate terbaik, lalu `audio/webm` (Opus).
+pub fn pick_best_audio_stream(json_val: &Value) -> Option<(String, String)> {
+    let adaptive = json_val
+        .get("streamingData")?
+        .get("adaptiveFormats")?
+        .as_array()?;
+
+    let mut best_mp4: Option<(u64, String)> = None;
+    let mut best_other: Option<(u64, String, String)> = None;
+
+    for fmt in adaptive {
+        let mime = fmt.get("mimeType").and_then(|m| m.as_str()).unwrap_or("");
+        if !mime.starts_with("audio/") {
+            continue;
+        }
+        let Some(url) = fmt.get("url").and_then(|u| u.as_str()).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let bitrate = fmt
+            .get("averageBitrate")
+            .or_else(|| fmt.get("bitrate"))
+            .and_then(|b| b.as_u64())
+            .unwrap_or(0);
+
+        if mime.starts_with("audio/mp4") {
+            if best_mp4.as_ref().is_none_or(|(b, _)| bitrate > *b) {
+                best_mp4 = Some((bitrate, url.to_string()));
+            }
+        } else {
+            let base_mime = mime.split(';').next().unwrap_or("audio/webm").to_string();
+            if best_other.as_ref().is_none_or(|(b, _, _)| bitrate > *b) {
+                best_other = Some((bitrate, url.to_string(), base_mime));
+            }
+        }
+    }
+
+    if let Some((_, url)) = best_mp4 {
+        return Some((url, "audio/mp4".to_string()));
+    }
+    best_other.map(|(_, url, mime)| (url, mime))
+}
+
+/// Unduh stream audio-only dari YouTube InnerTube (tanpa mengunduh track video).
+pub fn download_audio_innertube(video_id: &str) -> Result<(String, Vec<u8>, String), String> {
+    let agent: ureq::Agent = ureq::config::Config::builder().build().into();
+    let (title, json_val) = fetch_innertube_player(&agent, video_id)?;
+
+    let (stream_url, mime) = pick_best_audio_stream(&json_val)
+        .ok_or_else(|| "tidak ada stream audio-only yang tersedia".to_string())?;
+
+    let mut stream_resp = agent
+        .get(&stream_url)
+        .header("User-Agent", ANDROID_UA)
+        .call()
+        .map_err(|e| format!("gagal mengunduh stream audio: {e}"))?;
+
+    let bytes = stream_resp
+        .body_mut()
+        .with_config()
+        .limit(MAX_AUDIO_BYTES)
+        .read_to_vec()
+        .map_err(|e| format!("gagal membaca buffer audio: {e}"))?;
+
+    if bytes.is_empty() {
+        return Err("buffer audio kosong".to_string());
+    }
+
+    Ok((title, bytes, mime))
+}
+
 impl Command for Youtube {
     fn name(&self) -> &'static str {
         "yt"
@@ -149,7 +226,7 @@ impl Command for Youtube {
     }
 
     fn description(&self) -> &'static str {
-        "Download video YouTube: /yt <link>"
+        "Download video YouTube"
     }
 
     fn execute<'a>(
@@ -161,14 +238,14 @@ impl Command for Youtube {
         Box::pin(async move {
             let url = args.trim();
             if !url.starts_with("http") {
-                ctx.reply_quoting("❌ Masukkan URL YouTube yang valid.\nContoh: `/yt https://www.youtube.com/watch?v=...`").await?;
+                ctx.reply_quoting("Masukkan URL YouTube yang valid.\nContoh: `/yt https://www.youtube.com/watch?v=...`").await?;
                 return Ok(());
             }
 
             let video_id = match extract_video_id(url) {
                 Some(id) => id,
                 None => {
-                    ctx.reply_quoting("❌ Tidak dapat mengekstrak video ID dari link YouTube.").await?;
+                    ctx.reply_quoting("Tidak dapat membaca ID video dari link YouTube.").await?;
                     return Ok(());
                 }
             };
@@ -185,7 +262,7 @@ impl Command for Youtube {
             let (title, video_bytes) = match download_native_innertube(&video_id) {
                 Ok(res) => res,
                 Err(e) => {
-                    ctx.reply_quoting(format!("❌ Gagal mengunduh video: {e}")).await?;
+                    ctx.reply_quoting(format!("Gagal mengunduh video: {e}")).await?;
                     return Ok(());
                 }
             };
@@ -204,7 +281,7 @@ impl Command for Youtube {
             video.file_length = Some(upload.file_length);
             video.media_key_timestamp = Some(upload.media_key_timestamp);
             video.mimetype = Some("video/mp4".to_string());
-            video.caption = Some(format!("🎬 *{}*", title));
+            video.caption = Some(format!("*{title}*"));
 
             let mut message = wa::Message::default();
             message.video_message = MessageField::some(video);
@@ -213,5 +290,26 @@ impl Command for Youtube {
             let _ = ctx.react("✅").await;
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picks_audio_only_adaptive_stream() {
+        let json = serde_json::json!({
+            "streamingData": {
+                "adaptiveFormats": [
+                    { "mimeType": "video/mp4; codecs=\"avc1\"", "bitrate": 2000000, "url": "https://video.example/v.mp4" },
+                    { "mimeType": "audio/webm; codecs=\"opus\"", "averageBitrate": 160000, "url": "https://audio.example/a.webm" },
+                    { "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "averageBitrate": 128000, "url": "https://audio.example/a.m4a" }
+                ]
+            }
+        });
+        let (url, mime) = pick_best_audio_stream(&json).expect("audio stream");
+        assert_eq!(url, "https://audio.example/a.m4a");
+        assert_eq!(mime, "audio/mp4");
     }
 }
