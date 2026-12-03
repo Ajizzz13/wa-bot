@@ -4,6 +4,7 @@ use std::time::Duration;
 use regex::Regex;
 use serde_json::Value;
 use whatsapp_rust::bot::MessageContext;
+use whatsapp_rust::download::DownloadLimits;
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::wacore::download::MediaType;
 
