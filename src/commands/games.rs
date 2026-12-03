@@ -16,6 +16,11 @@ const SCORES_FILE: &str = "game_scores.json";
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36";
 
 static RNG_SEED: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
+static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_session_id() -> u64 {
+    SESSION_SEQ.fetch_add(1, Ordering::Relaxed)
+}
 
 fn next_rand(max: usize) -> usize {
     if max <= 1 {
@@ -128,6 +133,12 @@ static LENGKAPI_DATA: LazyLock<Vec<QuizItem>> = LazyLock::new(|| {
 });
 static KIMIA_DATA: LazyLock<Vec<QuizItem>> = LazyLock::new(|| {
     load_qa_list(include_str!("../../assets/games/tebakkimia.json"), "lambang", "unsur", None)
+        .into_iter()
+        .map(|mut q| {
+            q.question = format!("Apa nama unsur kimia dengan lambang *{}*?", q.question);
+            q
+        })
+        .collect()
 });
 
 static TEBAKGAMBAR_DATA: LazyLock<Vec<ImageQuizItem>> = LazyLock::new(|| {
@@ -316,10 +327,12 @@ impl ActiveGame {
 
 #[derive(Clone)]
 pub struct SuitPvpRoom {
+    pub id: u64,
     pub chat: String,
     pub p1_id: String,
     pub p1_name: String,
     pub p2_id: String,
+    pub p2_lid: Option<String>,
     pub p2_name: String,
     pub accepted: bool,
     pub p1_choice: Option<&'static str>,
@@ -375,8 +388,14 @@ pub struct WwSession {
     pub expires_at: Instant,
 }
 
+#[derive(Clone)]
+struct SessionEntry {
+    id: u64,
+    game: ActiveGame,
+}
+
 pub struct GameManager {
-    sessions: RwLock<HashMap<String, ActiveGame>>,
+    sessions: RwLock<HashMap<String, SessionEntry>>,
     scores: RwLock<HashMap<String, PlayerStats>>,
     suit_rooms: RwLock<Vec<SuitPvpRoom>>,
     ww_sessions: RwLock<HashMap<String, WwSession>>,
@@ -424,7 +443,7 @@ impl GameManager {
     fn cleanup_expired(&self, chat: &str) {
         if let Ok(mut map) = self.sessions.write() {
             if let Some(sess) = map.get(chat) {
-                if Instant::now() >= sess.expires_at() {
+                if Instant::now() >= sess.game.expires_at() {
                     map.remove(chat);
                 }
             }
@@ -432,6 +451,69 @@ impl GameManager {
         if let Ok(mut rooms) = self.suit_rooms.write() {
             rooms.retain(|r| Instant::now() < r.expires_at);
         }
+        if let Ok(mut wws) = self.ww_sessions.write() {
+            wws.retain(|_, s| Instant::now() < s.expires_at);
+        }
+    }
+
+    fn start_session(
+        self: &std::sync::Arc<Self>,
+        chat: String,
+        game: ActiveGame,
+        client: std::sync::Arc<whatsapp_rust::prelude::Client>,
+        timeout_secs: u64,
+    ) {
+        let id = next_session_id();
+        self.sessions
+            .write()
+            .unwrap()
+            .insert(chat.clone(), SessionEntry { id, game });
+
+        let mgr = std::sync::Arc::clone(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(timeout_secs)).await;
+            let expired = {
+                let mut map = mgr.sessions.write().unwrap();
+                match map.get(&chat).map(|e| &e.game) {
+                    Some(entry) if entry.id == id => map.remove(&chat).map(|e| e.game),
+                    _ => None,
+                }
+            };
+            if let Some(game) = expired {
+                let notice = match game {
+                    ActiveGame::Quiz(q) => {
+                        let desc = q.extra.as_deref().map(|d| format!("\nInfo : {d}")).unwrap_or_default();
+                        format!("*WAKTU HABIS*\n────────────────\nJawaban {} : *{}*{desc}", q.title, q.answer)
+                    }
+                    ActiveGame::Family(f) => {
+                        let list = f
+                            .answers
+                            .iter()
+                            .enumerate()
+                            .map(|(i, a)| format!("{}. {a}", i + 1))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        format!("*WAKTU HABIS — FAMILY 100*\n────────────────\n{list}")
+                    }
+                    ActiveGame::Bomb(b) => {
+                        format!("*WAKTU HABIS — BOMB*\n────────────────\nBom ada di kotak *{}*.", b.bomb_pos + 1)
+                    }
+                    ActiveGame::Minesweeper(_) => "*WAKTU HABIS — MINESWEEPER*\n────────────────\nSesi berakhir.".to_string(),
+                    ActiveGame::Hangman(h) => {
+                        format!("*WAKTU HABIS — HANGMAN*\n────────────────\nKata yang benar : *{}*", h.word)
+                    }
+                    ActiveGame::Angka(a) => {
+                        format!("*WAKTU HABIS — TEBAK ANGKA*\n────────────────\nAngka yang benar : *{}*", a.target)
+                    }
+                    ActiveGame::Blackjack(_) => "*WAKTU HABIS — BLACKJACK*\n────────────────\nSesi dibatalkan.".to_string(),
+                };
+                if let Ok(jid) = Jid::from_str(&chat) {
+                    let mut msg = wa::Message::default();
+                    msg.conversation = Some(notice);
+                    let _ = client.send_message(jid, msg).await;
+                }
+            }
+        });
     }
 }
 
@@ -705,19 +787,18 @@ async fn start_text_quiz(
         item.question
     );
 
-    {
-        let mut map = bot.games.sessions.write().unwrap();
-        map.insert(
-            chat,
-            ActiveGame::Quiz(SingleQuizSession {
-                title,
-                answer: item.answer.clone(),
-                extra: item.extra.clone(),
-                reward,
-                expires_at: Instant::now() + Duration::from_secs(120),
-            }),
-        );
-    }
+    bot.games.start_session(
+        chat,
+        ActiveGame::Quiz(SingleQuizSession {
+            title,
+            answer: item.answer.clone(),
+            extra: item.extra.clone(),
+            reward,
+            expires_at: Instant::now() + Duration::from_secs(120),
+        }),
+        std::sync::Arc::clone(&ctx.client),
+        120,
+    );
 
     ctx.reply_quoting(msg).await?;
     Ok(())
@@ -788,19 +869,18 @@ async fn start_image_quiz(
         "*{title}*\n────────────────\nWaktu : 2 menit • Hadiah : +{reward} poin\n_Ketik jawaban di chat, `/hint`, atau `/nyerah`._"
     ));
 
-    {
-        let mut map = bot.games.sessions.write().unwrap();
-        map.insert(
-            chat,
-            ActiveGame::Quiz(SingleQuizSession {
-                title,
-                answer: item.answer.clone(),
-                extra: item.extra.clone(),
-                reward,
-                expires_at: Instant::now() + Duration::from_secs(120),
-            }),
-        );
-    }
+    bot.games.start_session(
+        chat,
+        ActiveGame::Quiz(SingleQuizSession {
+            title,
+            answer: item.answer.clone(),
+            extra: item.extra.clone(),
+            reward,
+            expires_at: Instant::now() + Duration::from_secs(120),
+        }),
+        std::sync::Arc::clone(&ctx.client),
+        120,
+    );
 
     let mut message = wa::Message::default();
     message.image_message = MessageField::some(img_msg);
@@ -836,15 +916,25 @@ pub async fn handle_game_input(ctx: &MessageContext, bot: &BotContext, text: &st
             }
             let action = {
                 let mut rooms = bot.games.suit_rooms.write().unwrap();
-                if let Some(pos) = rooms
-                    .iter()
-                    .position(|r| r.chat == chat && !r.accepted && r.p2_id == player_id)
+                let sender_raw = ctx.info.source.sender.user_base();
+                if let Some(pos) = rooms.iter().position(|r| {
+                    r.chat == chat
+                        && !r.accepted
+                        && (r.p2_id == player_id
+                            || r.p2_id == sender_raw
+                            || r.p2_lid.as_deref() == Some(sender_raw)
+                            || r.p2_lid.as_deref() == Some(player_id.as_str()))
+                })
                 {
                     if lower == "tolak" {
                         let p1 = rooms[pos].p1_name.clone();
                         rooms.remove(pos);
                         Some(SuitAction::Declined(p1))
                     } else {
+                        rooms[pos].p2_id = player_id.clone();
+                        if !ctx.info.push_name.trim().is_empty() {
+                            rooms[pos].p2_name = ctx.info.push_name.trim().to_string();
+                        }
                         rooms[pos].accepted = true;
                         rooms[pos].expires_at = Instant::now() + Duration::from_secs(90);
                         Some(SuitAction::Accepted(rooms[pos].clone()))
@@ -897,9 +987,11 @@ pub async fn handle_game_input(ctx: &MessageContext, bot: &BotContext, text: &st
         map.get(&chat).cloned()
     };
 
-    let Some(active) = session else {
+    let Some(entry) = session else {
         return false;
     };
+    let sess_id = entry.id;
+    let active = entry.game;
 
     let (player_id, player_name) = resolve_player(ctx).await;
 
@@ -947,7 +1039,7 @@ pub async fn handle_game_input(ctx: &MessageContext, bot: &BotContext, text: &st
                     if all_found {
                         map.remove(&chat);
                     } else {
-                        map.insert(chat.clone(), ActiveGame::Family(fam.clone()));
+                        map.insert(chat.clone(), SessionEntry { id: sess_id, game: ActiveGame::Family(fam.clone()) });
                     }
                 }
                 let mut board = format_family_board(&fam);
@@ -1006,7 +1098,7 @@ pub async fn handle_game_input(ctx: &MessageContext, bot: &BotContext, text: &st
                     if won {
                         map.remove(&chat);
                     } else {
-                        map.insert(chat.clone(), ActiveGame::Bomb(b.clone()));
+                        map.insert(chat.clone(), SessionEntry { id: sess_id, game: ActiveGame::Bomb(b.clone()) });
                     }
                 }
                 let mut board = format_bomb_board(&b);
@@ -1050,7 +1142,7 @@ pub async fn handle_game_input(ctx: &MessageContext, bot: &BotContext, text: &st
                     if won {
                         map.remove(&chat);
                     } else {
-                        map.insert(chat.clone(), ActiveGame::Minesweeper(ms.clone()));
+                        map.insert(chat.clone(), SessionEntry { id: sess_id, game: ActiveGame::Minesweeper(ms.clone()) });
                     }
                 }
                 let board = format_minesweeper_board(&ms, won);
@@ -1090,7 +1182,7 @@ pub async fn handle_game_input(ctx: &MessageContext, bot: &BotContext, text: &st
                 if won || lost {
                     map.remove(&chat);
                 } else {
-                    map.insert(chat.clone(), ActiveGame::Hangman(hm.clone()));
+                    map.insert(chat.clone(), SessionEntry { id: sess_id, game: ActiveGame::Hangman(hm.clone()) });
                 }
             }
 
@@ -1153,7 +1245,7 @@ pub async fn handle_game_input(ctx: &MessageContext, bot: &BotContext, text: &st
                 };
                 {
                     let mut map = bot.games.sessions.write().unwrap();
-                    map.insert(chat.clone(), ActiveGame::Angka(ag.clone()));
+                    map.insert(chat.clone(), SessionEntry { id: sess_id, game: ActiveGame::Angka(ag.clone()) });
                 }
                 let _ = ctx
                     .reply_quoting(format!(
@@ -1191,7 +1283,7 @@ pub async fn handle_game_input(ctx: &MessageContext, bot: &BotContext, text: &st
                 } else {
                     {
                         let mut map = bot.games.sessions.write().unwrap();
-                        map.insert(chat.clone(), ActiveGame::Blackjack(bj.clone()));
+                        map.insert(chat.clone(), SessionEntry { id: sess_id, game: ActiveGame::Blackjack(bj.clone()) });
                     }
                     let _ = ctx
                         .reply_quoting(format!(
@@ -1320,6 +1412,7 @@ async fn handle_dm_game_input(ctx: &MessageContext, bot: &BotContext, trimmed: &
                 Reply(String),
                 ResolveDay(WwSession),
             }
+            let mut seer_report: Option<String> = None;
             let outcome = {
                 let mut wws = bot.games.ww_sessions.write().unwrap();
                 let mut res = None;
@@ -1348,7 +1441,7 @@ async fn handle_dm_game_input(ctx: &MessageContext, bot: &BotContext, trimmed: &
                             s.seer_done = true;
                             let t_name = s.players[idx].name.clone();
                             let t_role = s.players[idx].role.label();
-                            let _ = ctx.reply_quoting(format!("Hasil terawang *{t_name}* : {t_role}"));
+                            seer_report = Some(format!("Hasil terawang *{t_name}* : {t_role}"));
                         }
                         _ => {
                             res = Some(WwNightOutcome::Reply("Aksi tidak sesuai peran kamu.".to_string()));
@@ -1373,6 +1466,9 @@ async fn handle_dm_game_input(ctx: &MessageContext, bot: &BotContext, trimmed: &
                 res
             };
 
+            if let Some(rep) = seer_report {
+                let _ = ctx.reply_quoting(rep).await;
+            }
             match outcome {
                 Some(WwNightOutcome::Reply(msg)) => {
                     let _ = ctx.reply_quoting(msg).await;
@@ -1486,7 +1582,7 @@ impl Command for Family100 {
                 expires_at: Instant::now() + Duration::from_secs(180),
             };
             let board = format_family_board(&fam);
-            bot.games.sessions.write().unwrap().insert(chat, ActiveGame::Family(fam));
+            bot.games.start_session(chat, ActiveGame::Family(fam), std::sync::Arc::clone(&ctx.client), 180);
             ctx.reply_quoting(board).await?;
             Ok(())
         })
@@ -1580,7 +1676,7 @@ impl Command for Bomb {
                 expires_at: Instant::now() + Duration::from_secs(180),
             };
             let board = format_bomb_board(&sess);
-            bot.games.sessions.write().unwrap().insert(chat, ActiveGame::Bomb(sess));
+            bot.games.start_session(chat, ActiveGame::Bomb(sess), std::sync::Arc::clone(&ctx.client), 180);
             ctx.reply_quoting(board).await?;
             Ok(())
         })
@@ -1616,7 +1712,7 @@ impl Command for Minesweeper {
                 expires_at: Instant::now() + Duration::from_secs(240),
             };
             let board = format_minesweeper_board(&sess, false);
-            bot.games.sessions.write().unwrap().insert(chat, ActiveGame::Minesweeper(sess));
+            bot.games.start_session(chat, ActiveGame::Minesweeper(sess), std::sync::Arc::clone(&ctx.client), 240);
             ctx.reply_quoting(board).await?;
             Ok(())
         })
@@ -1650,7 +1746,7 @@ impl Command for Hangman {
                 expires_at: Instant::now() + Duration::from_secs(180),
             };
             let board = format_hangman_board(&sess);
-            bot.games.sessions.write().unwrap().insert(chat, ActiveGame::Hangman(sess));
+            bot.games.start_session(chat, ActiveGame::Hangman(sess), std::sync::Arc::clone(&ctx.client), 180);
             ctx.reply_quoting(board).await?;
             Ok(())
         })
@@ -1677,7 +1773,7 @@ impl Command for Angka {
                 max_bound: 100,
                 expires_at: Instant::now() + Duration::from_secs(120),
             };
-            bot.games.sessions.write().unwrap().insert(chat, ActiveGame::Angka(sess));
+            bot.games.start_session(chat, ActiveGame::Angka(sess), std::sync::Arc::clone(&ctx.client), 120);
             ctx.reply_quoting("*TEBAK ANGKA*\n────────────────\nTebak angka antara *1 - 100*.\nKesempatan : 7 kali\n\nKetik angka langsung di chat.").await?;
             Ok(())
         })
@@ -1711,33 +1807,54 @@ impl Command for Suit {
                 return Ok(());
             }
 
-            // 2. Tantang member grup (PvP): /suit @user
+            // 2. Tantang member grup (PvP): /suit @user atau reply pesan user
             if is_group_chat(&ctx.info.source.chat) {
-                let target_num = ctx
+                let raw_target: Option<String> = ctx
                     .message
                     .get_base_message()
                     .extended_text_message
                     .as_option()
                     .and_then(|e| e.context_info.as_option())
-                    .and_then(|c| c.mentioned_jid.first())
-                    .and_then(|j| normalize_phone_number(j))
-                    .or_else(|| normalize_phone_number(args));
+                    .and_then(|c| {
+                        c.mentioned_jid
+                            .first()
+                            .cloned()
+                            .or_else(|| c.participant.clone())
+                    });
 
-                if let Some(p2_id) = target_num {
+                let (p2_id_opt, p2_lid_opt) = if let Some(ref raw_jid_str) = raw_target {
+                    let mut resolved_phone: Option<String> = None;
+                    let mut raw_lid: Option<String> = None;
+                    if let Ok(jid) = raw_jid_str.parse::<whatsapp_rust::Jid>() {
+                        raw_lid = Some(jid.user_base().to_string());
+                        if let Ok(Some(entry)) = ctx.client.get_lid_pn_entry(&jid).await {
+                            resolved_phone = Some(entry.phone_number.to_string());
+                        }
+                    }
+                    let fallback = normalize_phone_number(raw_jid_str);
+                    (resolved_phone.or(fallback), raw_lid)
+                } else {
+                    (normalize_phone_number(args), None)
+                };
+
+                if let Some(p2_id) = p2_id_opt {
                     if p2_id == p1_id {
                         ctx.reply_quoting("Tidak bisa menantang diri sendiri.").await?;
                         return Ok(());
                     }
                     let chat = ctx.info.source.chat.to_string();
+                    let room_id = next_session_id();
                     bot.games.cleanup_expired(&chat);
                     {
                         let mut rooms = bot.games.suit_rooms.write().unwrap();
                         rooms.retain(|r| r.chat != chat);
                         rooms.push(SuitPvpRoom {
-                            chat,
+                            id: room_id,
+                            chat: chat.clone(),
                             p1_id,
                             p1_name: p1_name.clone(),
                             p2_id: p2_id.clone(),
+                            p2_lid: p2_lid_opt,
                             p2_name: format!("@{p2_id}"),
                             accepted: false,
                             p1_choice: None,
@@ -1745,6 +1862,33 @@ impl Command for Suit {
                             expires_at: Instant::now() + Duration::from_secs(60),
                         });
                     }
+                    // Timer 60 detik jika tantangan tidak direspons
+                    let mgr = std::sync::Arc::clone(&bot.games);
+                    let client_clone = std::sync::Arc::clone(&ctx.client);
+                    let chat_clone = chat.clone();
+                    let p2_display = p2_id.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                        let expired = {
+                            let mut rooms = mgr.suit_rooms.write().unwrap();
+                            if let Some(pos) = rooms.iter().position(|r| r.id == room_id && !r.accepted) {
+                                rooms.remove(pos);
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if expired {
+                            if let Ok(jid) = Jid::from_str(&chat_clone) {
+                                let mut msg = wa::Message::default();
+                                msg.conversation = Some(format!(
+                                    "*SUIT PvP DIBATALKAN*\n────────────────\nTantangan ke @{p2_display} tidak direspons dalam 60 detik."
+                                ));
+                                let _ = client_clone.send_message(jid, msg).await;
+                            }
+                        }
+                    });
+
                     ctx.reply_quoting(format!(
                         "*TANTANGAN SUIT PvP*\n────────────────\n{p1_name} menantang @{p2_id}.\nKetik `terima` atau `tolak` dalam 60 detik."
                     ))
@@ -1846,7 +1990,7 @@ impl Command for Blackjack {
                 dealer_cards: d_cards.clone(),
                 expires_at: Instant::now() + Duration::from_secs(120),
             };
-            bot.games.sessions.write().unwrap().insert(chat, ActiveGame::Blackjack(sess));
+            bot.games.start_session(chat, ActiveGame::Blackjack(sess), std::sync::Arc::clone(&ctx.client), 120);
 
             ctx.reply_quoting(format!(
                 "*BLACKJACK*\n────────────────\nKartu kamu : {} ({p_val})\nDealer : {} ?\nTaruhan : {bet} poin\n\nKetik `hit` atau `stand`.",
@@ -2122,7 +2266,7 @@ impl Command for Hint {
             let chat = ctx.info.source.chat.to_string();
             let hint_msg = {
                 let map = bot.games.sessions.read().unwrap();
-                match map.get(&chat) {
+                match map.get(&chat).map(|e| &e.game) {
                     Some(ActiveGame::Quiz(q)) => Some(format!("Clue {} : `{}`", q.title, make_hint(&q.answer))),
                     Some(ActiveGame::Family(f)) => {
                         let first_missing = f.answers.iter().enumerate().find(|(i, _)| f.found[*i].is_none());
@@ -2148,7 +2292,7 @@ impl Command for Nyerah {
     fn execute<'a>(&'a self, ctx: &'a MessageContext, _args: &'a str, bot: &'a BotContext) -> BoxFut<'a, CommandResult> {
         Box::pin(async move {
             let chat = ctx.info.source.chat.to_string();
-            let removed = bot.games.sessions.write().unwrap().remove(&chat);
+            let removed = bot.games.sessions.write().unwrap().remove(&chat).map(|e| e.game);
             let msg = match removed {
                 Some(ActiveGame::Quiz(q)) => {
                     let desc = q.extra.as_deref().map(|d| format!("\nInfo : {d}")).unwrap_or_default();
