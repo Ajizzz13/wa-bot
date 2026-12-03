@@ -17,13 +17,24 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 fn transcode_to_mp3(raw_audio: Vec<u8>, src_mime: String) -> (Vec<u8>, String) {
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let ext = if src_mime.contains("webm") { "webm" } else { "m4a" };
+    let ext = if src_mime.contains("webm") {
+        "webm"
+    } else if src_mime.contains("video/mp4") {
+        "mp4"
+    } else {
+        "m4a"
+    };
+    let fallback_mime = if src_mime.starts_with("audio/") {
+        src_mime
+    } else {
+        "audio/mp4".to_string()
+    };
     let tmp_dir = std::env::temp_dir();
     let in_path = tmp_dir.join(format!("wabot_yt_{pid}_{seq}.{ext}"));
     let out_path = tmp_dir.join(format!("wabot_yt_{pid}_{seq}.mp3"));
 
     if std::fs::write(&in_path, &raw_audio).is_err() {
-        return (raw_audio, src_mime);
+        return (raw_audio, fallback_mime);
     }
 
     let status = StdCommand::new("ffmpeg")
@@ -49,9 +60,9 @@ fn transcode_to_mp3(raw_audio: Vec<u8>, src_mime: String) -> (Vec<u8>, String) {
     let result = match status {
         Ok(s) if s.success() => match std::fs::read(&out_path) {
             Ok(mp3_bytes) if !mp3_bytes.is_empty() => (mp3_bytes, "audio/mpeg".to_string()),
-            _ => (raw_audio, src_mime),
+            _ => (raw_audio, fallback_mime),
         },
-        _ => (raw_audio, src_mime),
+        _ => (raw_audio, fallback_mime),
     };
 
     let _ = std::fs::remove_file(&out_path);

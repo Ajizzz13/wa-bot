@@ -8,6 +8,7 @@ use super::{BotContext, BoxFut, Command, CommandResult};
 pub struct Youtube;
 
 const ANDROID_UA: &str = "com.google.android.youtube/21.26.364 (Linux; U; Android 11) gzip";
+const IOS_UA: &str = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
 const MAX_VIDEO_BYTES: u64 = 60 * 1024 * 1024; // 60 MB batas WhatsApp
 const MAX_AUDIO_BYTES: u64 = 30 * 1024 * 1024; // 30 MB batas audio
 
@@ -188,32 +189,91 @@ pub fn pick_best_audio_stream(json_val: &Value) -> Option<(String, String)> {
     best_other.map(|(_, url, mime)| (url, mime))
 }
 
-/// Unduh stream audio-only dari YouTube InnerTube (tanpa mengunduh track video).
-pub fn download_audio_innertube(video_id: &str) -> Result<(String, Vec<u8>, String), String> {
-    let agent: ureq::Agent = ureq::config::Config::builder().build().into();
-    let (title, json_val) = fetch_innertube_player(&agent, video_id)?;
+fn fetch_innertube_ios(agent: &ureq::Agent, video_id: &str) -> Result<(String, Value), String> {
+    let payload = serde_json::json!({
+        "videoId": video_id,
+        "context": {
+            "client": {
+                "clientName": "IOS",
+                "clientVersion": "20.10.4",
+                "deviceModel": "iPhone16,2",
+                "osName": "iPhone",
+                "osVersion": "18.3.2.22D82"
+            }
+        }
+    });
+    let payload_str = payload.to_string();
 
-    let (stream_url, mime) = pick_best_audio_stream(&json_val)
-        .ok_or_else(|| "tidak ada stream audio-only yang tersedia".to_string())?;
+    let mut resp = agent
+        .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+        .header("Content-Type", "application/json")
+        .header("User-Agent", IOS_UA)
+        .send(&payload_str)
+        .map_err(|e| format!("request InnerTube iOS gagal: {e}"))?;
 
-    let mut stream_resp = agent
-        .get(&stream_url)
-        .header("User-Agent", ANDROID_UA)
-        .call()
-        .map_err(|e| format!("gagal mengunduh stream audio: {e}"))?;
-
-    let bytes = stream_resp
+    let body_str = resp
         .body_mut()
         .with_config()
-        .limit(MAX_AUDIO_BYTES)
-        .read_to_vec()
-        .map_err(|e| format!("gagal membaca buffer audio: {e}"))?;
+        .limit(4 * 1024 * 1024)
+        .read_to_string()
+        .map_err(|e| format!("gagal membaca respons InnerTube iOS: {e}"))?;
 
-    if bytes.is_empty() {
-        return Err("buffer audio kosong".to_string());
+    let json_val: Value =
+        serde_json::from_str(&body_str).map_err(|e| format!("JSON parse error: {e}"))?;
+
+    let playability = json_val.get("playabilityStatus");
+    let status = playability
+        .and_then(|p| p.get("status"))
+        .and_then(|s| s.as_str())
+        .unwrap_or("UNKNOWN");
+
+    if status != "OK" {
+        let reason = playability
+            .and_then(|p| p.get("reason"))
+            .and_then(|r| r.as_str())
+            .unwrap_or("video tidak dapat diputar");
+        return Err(format!("{status}: {reason}"));
     }
 
-    Ok((title, bytes, mime))
+    let title = json_val
+        .get("videoDetails")
+        .and_then(|v| v.get("title"))
+        .and_then(|t| t.as_str())
+        .unwrap_or("YouTube Audio")
+        .to_string();
+
+    Ok((title, json_val))
+}
+
+/// Unduh stream audio-only dari YouTube InnerTube (klien iOS menyediakan URL adaptiveFormats audio-only langsung).
+/// Jika klien iOS gagal, fallback ke stream Android lalu diekstrak audionya lewat ffmpeg.
+pub fn download_audio_innertube(video_id: &str) -> Result<(String, Vec<u8>, String), String> {
+    let agent: ureq::Agent = ureq::config::Config::builder().build().into();
+
+    if let Ok((title, json_val)) = fetch_innertube_ios(&agent, video_id) {
+        if let Some((stream_url, mime)) = pick_best_audio_stream(&json_val) {
+            if let Ok(mut stream_resp) = agent
+                .get(&stream_url)
+                .header("User-Agent", IOS_UA)
+                .call()
+            {
+                if let Ok(bytes) = stream_resp
+                    .body_mut()
+                    .with_config()
+                    .limit(MAX_AUDIO_BYTES)
+                    .read_to_vec()
+                {
+                    if !bytes.is_empty() {
+                        return Ok((title, bytes, mime));
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback terakhir: unduh muxed Android MP4 lalu ffmpeg membuang track video (-vn) menjadi MP3 murni
+    let (title, bytes) = download_native_innertube(video_id)?;
+    Ok((title, bytes, "video/mp4".to_string()))
 }
 
 impl Command for Youtube {
