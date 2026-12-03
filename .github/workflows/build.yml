@@ -5,17 +5,52 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      test_webhook_only:
+        description: "Test webhook connection only (skip Rust build)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  test-webhook:
+    name: Test Auto-Update Webhook
+    if: github.event_name == 'workflow_dispatch' && inputs.test_webhook_only
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping & trigger bot webhook via OpenTunnel
+        env:
+          WEBHOOK_URL: ${{ secrets.UPDATE_WEBHOOK_URL }}
+          WEBHOOK_SECRET: ${{ secrets.UPDATE_WEBHOOK_SECRET }}
+        run: |
+          if [ -z "$WEBHOOK_URL" ]; then
+            echo "ERROR: UPDATE_WEBHOOK_URL belum diset di GitHub Secrets."
+            exit 1
+          fi
+          BASE="${WEBHOOK_URL%/}"
+          echo "1) Cek GET /health..."
+          HEALTH_CODE=$(curl -sS -m 15 -o /tmp/health.json -w "%{http_code}" "$BASE/health")
+          echo "HTTP $HEALTH_CODE: $(cat /tmp/health.json)"
+
+          echo "2) Kirim POST /webhook..."
+          POST_CODE=$(curl -sS -m 15 -o /tmp/webhook.json -w "%{http_code}" -X POST "$BASE/webhook" \
+            -H "X-Update-Secret: $WEBHOOK_SECRET" \
+            -H "Content-Type: application/json" \
+            -d '{"test":true}')
+          echo "HTTP $POST_CODE: $(cat /tmp/webhook.json)"
+          if [ "$POST_CODE" != "202" ] && [ "$POST_CODE" != "200" ]; then
+            exit 1
+          fi
+
   build:
     name: Build (musl, x86_64, static)
+    if: github.event_name != 'workflow_dispatch' || !inputs.test_webhook_only
     runs-on: ubuntu-latest
     env:
       CARGO_TERM_COLOR: always
