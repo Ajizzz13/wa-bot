@@ -8,6 +8,7 @@ use tokio::sync::Semaphore;
 use whatsapp_rust::bot::MessageContext;
 use whatsapp_rust::prelude::MessageExt;
 
+pub mod autoupdate;
 pub mod brat;
 pub mod facebook;
 pub mod hd;
@@ -54,10 +55,11 @@ pub fn normalize_phone_number(raw: &str) -> Option<String> {
     Some(digits)
 }
 
-fn load_settings() -> (bool, Vec<String>) {
+fn load_settings() -> (bool, bool, Vec<String>) {
     if let Ok(content) = std::fs::read_to_string(SETTINGS_FILE) {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
             let private_mode = val.get("private_mode").and_then(|v| v.as_bool()).unwrap_or(false);
+            let auto_update = val.get("auto_update").and_then(|v| v.as_bool()).unwrap_or(false);
             let owners = val
                 .get("owners")
                 .and_then(|v| v.as_array())
@@ -67,15 +69,16 @@ fn load_settings() -> (bool, Vec<String>) {
                         .collect()
                 })
                 .unwrap_or_default();
-            return (private_mode, owners);
+            return (private_mode, auto_update, owners);
         }
     }
-    (false, Vec::new())
+    (false, false, Vec::new())
 }
 
-fn save_settings(private_mode: bool, owners: &[String]) {
+fn save_settings(private_mode: bool, auto_update: bool, owners: &[String]) {
     let val = serde_json::json!({
         "private_mode": private_mode,
+        "auto_update": auto_update,
         "owners": owners,
     });
     if let Ok(j) = serde_json::to_string_pretty(&val) {
@@ -87,7 +90,9 @@ pub struct BotContext {
     pub start_time: Instant,
     pub commands: Vec<CommandMeta>,
     pub media_permits: Arc<Semaphore>,
+    pub http: ureq::Agent,
     pub private_mode: Arc<AtomicBool>,
+    pub auto_update: Arc<AtomicBool>,
     pub bot_number: Option<String>,
     pub extra_owners: Arc<std::sync::RwLock<Vec<String>>>,
     pub schedules: Arc<std::sync::RwLock<Vec<online::OnlineSchedule>>>,
@@ -102,7 +107,17 @@ impl BotContext {
     pub fn set_private_mode(&self, enabled: bool) {
         self.private_mode.store(enabled, Ordering::Relaxed);
         let owners = self.get_owners();
-        save_settings(enabled, &owners);
+        save_settings(enabled, self.is_auto_update(), &owners);
+    }
+
+    pub fn is_auto_update(&self) -> bool {
+        self.auto_update.load(Ordering::Relaxed)
+    }
+
+    pub fn set_auto_update(&self, enabled: bool) {
+        self.auto_update.store(enabled, Ordering::Relaxed);
+        let owners = self.get_owners();
+        save_settings(self.is_private_mode(), enabled, &owners);
     }
 
     pub fn get_owners(&self) -> Vec<String> {
@@ -114,8 +129,7 @@ impl BotContext {
             if !g.contains(&num) {
                 g.push(num);
                 let owners = g.clone();
-                let priv_mode = self.is_private_mode();
-                save_settings(priv_mode, &owners);
+                save_settings(self.is_private_mode(), self.is_auto_update(), &owners);
                 return true;
             }
         }
@@ -128,8 +142,7 @@ impl BotContext {
             g.retain(|x| x != num);
             if g.len() != initial_len {
                 let owners = g.clone();
-                let priv_mode = self.is_private_mode();
-                save_settings(priv_mode, &owners);
+                save_settings(self.is_private_mode(), self.is_auto_update(), &owners);
                 return true;
             }
         }
@@ -285,6 +298,7 @@ impl CommandRegistry {
             Box::new(online::Online),
             Box::new(rvo::Rvo),
             Box::new(hd::Hd),
+            Box::new(autoupdate::AutoUpdate),
         ];
 
         let meta = cmd_list
@@ -295,14 +309,20 @@ impl CommandRegistry {
             })
             .collect();
 
-        let (priv_mode, owners) = load_settings();
+        let (priv_mode, auto_update, owners) = load_settings();
+        let http: ureq::Agent = ureq::config::Config::builder()
+            .timeout_global(Some(std::time::Duration::from_secs(60)))
+            .build()
+            .into();
         Self {
             commands: cmd_list,
             bot_ctx: BotContext {
                 start_time: Instant::now(),
                 commands: meta,
-                media_permits: Arc::new(Semaphore::new(1)),
+                media_permits: Arc::new(Semaphore::new(2)),
+                http,
                 private_mode: Arc::new(AtomicBool::new(priv_mode)),
+                auto_update: Arc::new(AtomicBool::new(auto_update)),
                 bot_number,
                 extra_owners: Arc::new(std::sync::RwLock::new(owners)),
                 schedules: Arc::new(std::sync::RwLock::new(online::load_schedules())),
@@ -354,11 +374,124 @@ impl CommandRegistry {
             if matches {
                 if let Err(e) = cmd.execute(ctx, args, &self.bot_ctx).await {
                     eprintln!("command {} failed: {e}", cmd.name());
-                    let _ = ctx.reply(format!("⚠️ Terjadi kesalahan: {e}")).await;
+                    let _ = ctx.reply(format!("Terjadi kesalahan: {e}")).await;
                 }
                 return true;
             }
         }
         false
     }
+}
+
+struct TempEncryptedFile {
+    path: std::path::PathBuf,
+    len: u64,
+}
+
+impl Drop for TempEncryptedFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+impl whatsapp_rust::wacore::upload::UploadSource for TempEncryptedFile {
+    fn len(&self) -> u64 {
+        self.len
+    }
+
+    fn reader_from(&self, offset: u64) -> std::io::Result<Box<dyn std::io::Read + Send>> {
+        use std::io::{Seek, SeekFrom};
+        let mut f = std::fs::File::open(&self.path)?;
+        if offset > 0 {
+            f.seek(SeekFrom::Start(offset))?;
+        }
+        Ok(Box::new(f))
+    }
+}
+
+static STREAM_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Unduh stream HTTP sambil langsung mengenkripsi secara streaming ke file sementara,
+/// lalu upload ke CDN WhatsApp via `upload_stream` (hemat RAM & lebih cepat).
+pub async fn stream_download_and_upload(
+    client: &Arc<whatsapp_rust::prelude::Client>,
+    agent: ureq::Agent,
+    url: String,
+    user_agent: &'static str,
+    referer: Option<&'static str>,
+    max_bytes: u64,
+    media_type: whatsapp_rust::wacore::download::MediaType,
+) -> Result<whatsapp_rust::upload::UploadResponse, String> {
+    let (source, info) = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        use std::io::{BufWriter, Read, Write};
+
+        let mut req = agent.get(&url).header("User-Agent", user_agent);
+        if let Some(r) = referer {
+            req = req.header("Referer", r);
+        }
+        let mut resp = req
+            .call()
+            .map_err(|e| format!("gagal mengunduh stream: {e}"))?;
+
+        let seq = STREAM_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = std::env::temp_dir().join(format!(
+            "wabot_enc_{}_{seq}.bin",
+            std::process::id()
+        ));
+
+        let file = std::fs::File::create(&tmp_path)
+            .map_err(|e| format!("gagal membuat file sementara: {e}"))?;
+        let mut writer = BufWriter::with_capacity(64 * 1024, file);
+        let reader = resp.body_mut().as_reader().take(max_bytes + 1);
+
+        let enc_res =
+            whatsapp_rust::wacore::upload::encrypt_media_streaming(reader, &mut writer, media_type);
+        let info = match enc_res {
+            Ok(i) => i,
+            Err(e) => {
+                drop(writer);
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(format!("gagal mengenkripsi stream: {e}"));
+            }
+        };
+
+        if let Err(e) = writer.flush() {
+            drop(writer);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("gagal menulis file terenkripsi: {e}"));
+        }
+        drop(writer);
+
+        if info.file_length == 0 {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err("stream media kosong".to_string());
+        }
+        if info.file_length > max_bytes {
+            let _ = std::fs::remove_file(&tmp_path);
+            let mb = max_bytes / (1024 * 1024);
+            return Err(format!("ukuran media melebihi batas {mb} MB"));
+        }
+
+        let enc_len = std::fs::metadata(&tmp_path)
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&tmp_path);
+                format!("gagal membaca metadata file: {e}")
+            })?
+            .len();
+
+        Ok((
+            TempEncryptedFile {
+                path: tmp_path,
+                len: enc_len,
+            },
+            info,
+        ))
+    })
+    .await
+    .map_err(|e| format!("task download gagal: {e}"))??;
+
+    client
+        .upload_stream(source, info, media_type)
+        .await
+        .map_err(|e| format!("gagal mengunggah media ke WhatsApp: {e}"))
 }

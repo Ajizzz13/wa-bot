@@ -1,0 +1,499 @@
+use std::fs;
+use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+use serde_json::Value;
+use whatsapp_rust::bot::MessageContext;
+use whatsapp_rust::prelude::*;
+
+use super::{is_owner, BotContext, BoxFut, Command, CommandResult};
+
+pub struct AutoUpdate;
+
+pub const BUILD_SHA: &str = match option_env!("WA_BOT_BUILD_SHA") {
+    Some(s) if !s.is_empty() => s,
+    _ => "dev",
+};
+
+const RELEASE_JSON_URL: &str =
+    "https://github.com/Ajizzz13/wa-bot/releases/download/latest/release.json";
+const RELEASE_BIN_URL: &str =
+    "https://github.com/Ajizzz13/wa-bot/releases/download/latest/wa-bot-linux-x86_64-musl";
+const CHECK_INTERVAL_SECS: u64 = 600; // 10 menit
+const MAX_BINARY_BYTES: u64 = 120 * 1024 * 1024;
+const USER_AGENT: &str = "wa-bot-updater/1.0";
+
+#[derive(Debug, Clone)]
+pub struct ReleaseInfo {
+    pub sha: String,
+    pub short_sha: String,
+    pub sha256: String,
+    pub built_at: String,
+}
+
+fn short_sha(sha: &str) -> &str {
+    if sha.len() >= 7 {
+        &sha[..7]
+    } else {
+        sha
+    }
+}
+
+/// Implementasi ringan FIPS 180-4 SHA-256 tanpa dependensi crate tambahan.
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity(((data.len() + 9 + 63) / 64) * 64);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in padded.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut out = String::with_capacity(64);
+    for word in h {
+        out.push_str(&format!("{word:08x}"));
+    }
+    out
+}
+
+pub fn fetch_latest_release(agent: &ureq::Agent) -> Result<ReleaseInfo, String> {
+    let mut resp = agent
+        .get(RELEASE_JSON_URL)
+        .header("User-Agent", USER_AGENT)
+        .call()
+        .map_err(|e| format!("gagal memeriksa release terbaru: {e}"))?;
+
+    let text = resp
+        .body_mut()
+        .with_config()
+        .limit(64 * 1024)
+        .read_to_string()
+        .map_err(|e| format!("gagal membaca release.json: {e}"))?;
+
+    let v: Value = serde_json::from_str(&text).map_err(|e| format!("release.json tidak valid: {e}"))?;
+    let sha = v
+        .get("sha")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "field sha kosong di release.json".to_string())?
+        .to_string();
+    let short = v
+        .get("short_sha")
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| short_sha(&sha).to_string());
+    let sha256 = v
+        .get("sha256")
+        .and_then(|x| x.as_str())
+        .filter(|s| s.len() == 64)
+        .ok_or_else(|| "field sha256 tidak valid di release.json".to_string())?
+        .to_lowercase();
+    let built_at = v
+        .get("built_at")
+        .and_then(|x| x.as_str())
+        .unwrap_or("-")
+        .to_string();
+
+    Ok(ReleaseInfo {
+        sha,
+        short_sha: short,
+        sha256,
+        built_at,
+    })
+}
+
+/// Unduh binary terbaru, verifikasi header ELF + SHA-256, lalu swap atomik ke `current_exe`.
+pub fn download_and_swap_binary(agent: &ureq::Agent, expected_sha256: &str) -> Result<PathBuf, String> {
+    let exe_path = std::env::current_exe().map_err(|e| format!("gagal membaca path binary: {e}"))?;
+    let new_path = exe_path.with_extension("new");
+    let bak_path = exe_path.with_extension("bak");
+
+    let mut resp = agent
+        .get(RELEASE_BIN_URL)
+        .header("User-Agent", USER_AGENT)
+        .call()
+        .map_err(|e| format!("gagal mengunduh binary terbaru: {e}"))?;
+
+    let mut buf = Vec::new();
+    resp.body_mut()
+        .as_reader()
+        .take(MAX_BINARY_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("gagal membaca stream binary: {e}"))?;
+
+    if buf.len() as u64 > MAX_BINARY_BYTES {
+        return Err("ukuran binary melebihi batas aman".to_string());
+    }
+    if buf.len() < 4 || &buf[..4] != b"\x7fELF" {
+        return Err("file yang diunduh bukan binary ELF Linux yang valid".to_string());
+    }
+
+    let actual_sha = sha256_hex(&buf);
+    if actual_sha != expected_sha256 {
+        return Err(format!(
+            "verifikasi SHA-256 gagal (diharapkan {}, dapat {})",
+            &expected_sha256[..12],
+            &actual_sha[..12]
+        ));
+    }
+
+    fs::write(&new_path, &buf).map_err(|e| format!("gagal menulis binary baru: {e}"))?;
+    drop(buf);
+
+    let mut perms = fs::metadata(&new_path)
+        .map_err(|e| format!("gagal membaca permission: {e}"))?
+        .permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&new_path, perms).map_err(|e| format!("gagal set chmod +x: {e}"))?;
+
+    // Backup binary lama (abaikan jika gagal copy) lalu ganti secara atomik
+    let _ = fs::copy(&exe_path, &bak_path);
+    fs::rename(&new_path, &exe_path).map_err(|e| {
+        let _ = fs::remove_file(&new_path);
+        format!("gagal mengganti binary aktif: {e}")
+    })?;
+
+    Ok(exe_path)
+}
+
+/// Ganti proses saat ini secara langsung dengan binary baru memakai argumen yang sama.
+pub fn restart_self(exe_path: PathBuf) -> ! {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let err = std::process::Command::new(&exe_path).args(&args).exec();
+    eprintln!("[AutoUpdate] gagal exec binary baru: {err}");
+    std::process::exit(1);
+}
+
+fn phone_to_jid(phone: &str) -> Option<Jid> {
+    let digits: String = phone.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    Jid::from_str(&format!("{digits}@s.whatsapp.net")).ok()
+}
+
+/// Background loop pengecekan update berkala (tiap 10 menit saat `auto_update` aktif).
+pub async fn run_auto_updater(
+    client_slot: Arc<Mutex<Option<Arc<whatsapp_rust::prelude::Client>>>>,
+    auto_update_flag: Arc<AtomicBool>,
+    extra_owners: Arc<RwLock<Vec<String>>>,
+    http: ureq::Agent,
+) {
+    // Tunggu sebentar setelah startup agar koneksi stabil
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    let mut ticker = tokio::time::interval(Duration::from_secs(CHECK_INTERVAL_SECS));
+
+    loop {
+        ticker.tick().await;
+        if !auto_update_flag.load(Ordering::Relaxed) {
+            continue;
+        }
+
+        let agent = http.clone();
+        let release = match tokio::task::spawn_blocking(move || fetch_latest_release(&agent)).await {
+            Ok(Ok(rel)) => rel,
+            Ok(Err(e)) => {
+                eprintln!("[AutoUpdate] cek release gagal: {e}");
+                continue;
+            }
+            Err(_) => continue,
+        };
+
+        if release.sha == BUILD_SHA {
+            continue;
+        }
+
+        eprintln!(
+            "[AutoUpdate] versi baru terdeteksi: {} -> {}",
+            short_sha(BUILD_SHA),
+            release.short_sha
+        );
+
+        let agent2 = http.clone();
+        let expected = release.sha256.clone();
+        let exe_path = match tokio::task::spawn_blocking(move || {
+            download_and_swap_binary(&agent2, &expected)
+        })
+        .await
+        {
+            Ok(Ok(p)) => p,
+            Ok(Err(e)) => {
+                eprintln!("[AutoUpdate] gagal memperbarui binary: {e}");
+                continue;
+            }
+            Err(_) => continue,
+        };
+
+        // Kirim notifikasi singkat ke owner sebelum restart
+        let client_opt = client_slot.lock().ok().and_then(|g| g.clone());
+        if let Some(client) = client_opt {
+            let notice = format!(
+                "*AUTO UPDATE*\n\
+                 ────────────────\n\
+                 Versi : {} -> {}\n\
+                 Status : Memulai ulang bot...",
+                short_sha(BUILD_SHA),
+                release.short_sha
+            );
+            let mut msg = wa::Message::default();
+            msg.conversation = Some(notice);
+
+            let mut target_jids = Vec::new();
+            if let Some(pn) = client.pn() {
+                if let Some(j) = phone_to_jid(pn.user_base()) {
+                    target_jids.push(j);
+                }
+            }
+            if let Ok(owners) = extra_owners.read() {
+                for num in owners.iter() {
+                    if let Some(j) = phone_to_jid(num) {
+                        if !target_jids.contains(&j) {
+                            target_jids.push(j);
+                        }
+                    }
+                }
+            }
+
+            for jid in target_jids {
+                let _ = client.send_message(jid, msg.clone()).await;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+
+        restart_self(exe_path);
+    }
+}
+
+impl Command for AutoUpdate {
+    fn name(&self) -> &'static str {
+        "autoupdate"
+    }
+
+    fn aliases(&self) -> &'static [&'static str] {
+        &["update", "up"]
+    }
+
+    fn description(&self) -> &'static str {
+        "Atur auto-update atau update manual"
+    }
+
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a MessageContext,
+        args: &'a str,
+        bot: &'a BotContext,
+    ) -> BoxFut<'a, CommandResult> {
+        Box::pin(async move {
+            if !is_owner(ctx, bot).await {
+                ctx.reply_quoting("Perintah ini khusus untuk *Owner* bot.").await?;
+                return Ok(());
+            }
+
+            let arg = args.trim().to_lowercase();
+            match arg.as_str() {
+                "on" | "aktif" | "1" | "enable" => {
+                    bot.set_auto_update(true);
+                    ctx.reply_quoting(
+                        "*AUTO UPDATE AKTIF*\n\
+                         ────────────────\n\
+                         Bot akan mengecek update otomatis tiap 10 menit.",
+                    )
+                    .await?;
+                }
+                "off" | "mati" | "0" | "disable" => {
+                    bot.set_auto_update(false);
+                    ctx.reply_quoting(
+                        "*AUTO UPDATE NONAKTIF*\n\
+                         ────────────────\n\
+                         Gunakan `/update now` untuk memperbarui secara manual.",
+                    )
+                    .await?;
+                }
+                "now" | "cek" | "check" | "force" => {
+                    let force = arg == "force";
+                    let _ = ctx.react("⏳").await;
+
+                    let agent = bot.http.clone();
+                    let release = match tokio::task::spawn_blocking(move || {
+                        fetch_latest_release(&agent)
+                    })
+                    .await
+                    {
+                        Ok(Ok(r)) => r,
+                        Ok(Err(e)) => {
+                            ctx.reply_quoting(format!("Gagal mengecek update: {e}")).await?;
+                            return Ok(());
+                        }
+                        Err(e) => {
+                            ctx.reply_quoting(format!("Task update gagal: {e}")).await?;
+                            return Ok(());
+                        }
+                    };
+
+                    if !force && release.sha == BUILD_SHA {
+                        ctx.reply_quoting(format!(
+                            "*UPDATE*\n\
+                             ────────────────\n\
+                             Versi : `{}`\n\
+                             Status : Sudah versi terbaru",
+                            short_sha(BUILD_SHA)
+                        ))
+                        .await?;
+                        let _ = ctx.react("✅").await;
+                        return Ok(());
+                    }
+
+                    ctx.reply_quoting(format!(
+                        "*MENGUNDUH UPDATE*\n\
+                         ────────────────\n\
+                         Versi : `{}` -> `{}`\n\
+                         Build : {}",
+                        short_sha(BUILD_SHA),
+                        release.short_sha,
+                        release.built_at
+                    ))
+                    .await?;
+
+                    let agent2 = bot.http.clone();
+                    let expected = release.sha256.clone();
+                    let exe_path = match tokio::task::spawn_blocking(move || {
+                        download_and_swap_binary(&agent2, &expected)
+                    })
+                    .await
+                    {
+                        Ok(Ok(p)) => p,
+                        Ok(Err(e)) => {
+                            ctx.reply_quoting(format!("Update gagal: {e}")).await?;
+                            return Ok(());
+                        }
+                        Err(e) => {
+                            ctx.reply_quoting(format!("Task update gagal: {e}")).await?;
+                            return Ok(());
+                        }
+                    };
+
+                    let _ = ctx
+                        .reply_quoting("Update selesai diverifikasi. Memulai ulang bot...")
+                        .await;
+                    let _ = ctx.react("✅").await;
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    restart_self(exe_path);
+                }
+                _ => {
+                    let status = if bot.is_auto_update() {
+                        "Aktif — Cek tiap 10 menit"
+                    } else {
+                        "Nonaktif"
+                    };
+                    let text = format!(
+                        "*AUTO UPDATE*\n\
+                         ────────────────\n\
+                         Status : {status}\n\
+                         Versi : `{}`\n\n\
+                         • `/autoupdate on` — Aktifkan auto-update\n\
+                         • `/autoupdate off` — Matikan auto-update\n\
+                         • `/update now` — Cek & update sekarang\n\
+                         • `/update force` — Paksa pasang ulang latest",
+                        short_sha(BUILD_SHA)
+                    );
+                    ctx.reply_quoting(text).await?;
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sha256_matches_nist_vector() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
+}

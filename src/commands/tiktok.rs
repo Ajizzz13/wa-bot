@@ -355,55 +355,42 @@ impl Command for TikTok {
             let _media_heap = super::MediaHeapGuard;
 
             {
-                let (extracted, agent) = match try_extract_native(url) {
+                let url_owned = url.to_string();
+                let extracted_res = tokio::task::spawn_blocking(move || {
+                    try_extract_native(&url_owned).or_else(|| try_extract_tikwm(&url_owned))
+                })
+                .await
+                .ok()
+                .flatten();
+
+                let (extracted, agent) = match extracted_res {
                     Some(res) => res,
-                    None => match try_extract_tikwm(url) {
-                        Some(res) => res,
-                        None => {
-                            ctx.reply_quoting("Gagal mengekstrak media TikTok. Pastikan post bersifat publik.").await?;
-                            return Ok(());
-                        }
-                    },
+                    None => {
+                        ctx.reply_quoting("Gagal mengekstrak media TikTok. Pastikan post bersifat publik.").await?;
+                        return Ok(());
+                    }
                 };
                 crate::media_memory_checkpoint("tt extracted");
 
                 match &extracted.media {
                     TikTokMedia::Video(stream_url) => {
-                        let mut stream_resp = match agent
-                            .get(stream_url)
-                            .header("User-Agent", USER_AGENT)
-                            .header("Referer", "https://www.tiktok.com/")
-                            .call()
+                        let upload = match super::stream_download_and_upload(
+                            &ctx.client,
+                            agent,
+                            stream_url.clone(),
+                            USER_AGENT,
+                            Some("https://www.tiktok.com/"),
+                            MAX_VIDEO_BYTES,
+                            MediaType::Video,
+                        )
+                        .await
                         {
-                            Ok(r) => r,
+                            Ok(u) => u,
                             Err(e) => {
                                 ctx.reply_quoting(format!("Gagal mengunduh video TikTok: {e}")).await?;
                                 return Ok(());
                             }
                         };
-
-                        let video_bytes = match stream_resp
-                            .body_mut()
-                            .with_config()
-                            .limit(MAX_VIDEO_BYTES)
-                            .read_to_vec()
-                        {
-                            Ok(b) if !b.is_empty() => b,
-                            Ok(_) => {
-                                ctx.reply_quoting("Stream video TikTok kosong.").await?;
-                                return Ok(());
-                            }
-                            Err(e) => {
-                                ctx.reply_quoting(format!("Video terlalu besar atau koneksi terputus: {e}")).await?;
-                                return Ok(());
-                            }
-                        };
-                        crate::media_memory_checkpoint("tt downloaded");
-
-                        let upload = ctx
-                            .client
-                            .upload(video_bytes, MediaType::Video, Default::default())
-                            .await?;
                         crate::media_memory_checkpoint("tt uploaded");
 
                         let mut video = wa::message::VideoMessage::default();
@@ -423,43 +410,53 @@ impl Command for TikTok {
                         ctx.send_message(message).await?;
                     }
                     TikTokMedia::Photos(photo_urls) => {
-                        let mut uploaded_photos = Vec::with_capacity(photo_urls.len());
-                        for photo_url in photo_urls {
-                            let mut resp = match agent
-                                .get(photo_url)
-                                .header("User-Agent", USER_AGENT)
-                                .header("Referer", "https://www.tiktok.com/")
-                                .call()
-                            {
-                                Ok(r) => r,
-                                Err(e) => {
-                                    if uploaded_photos.is_empty() {
-                                        ctx.reply_quoting(format!("Gagal mengunduh foto TikTok: {e}")).await?;
-                                        return Ok(());
+                        let slide_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
+                        let mut join_set = tokio::task::JoinSet::new();
+
+                        for (idx, photo_url) in photo_urls.iter().cloned().enumerate() {
+                            let sem = std::sync::Arc::clone(&slide_sem);
+                            let client = std::sync::Arc::clone(&ctx.client);
+                            let ag = agent.clone();
+                            join_set.spawn(async move {
+                                let _permit = sem.acquire_owned().await.ok()?;
+                                let (img_bytes, mimetype) = tokio::task::spawn_blocking(move || {
+                                    let mut resp = ag
+                                        .get(&photo_url)
+                                        .header("User-Agent", USER_AGENT)
+                                        .header("Referer", "https://www.tiktok.com/")
+                                        .call()
+                                        .ok()?;
+                                    let raw = resp
+                                        .body_mut()
+                                        .with_config()
+                                        .limit(MAX_IMAGE_BYTES)
+                                        .read_to_vec()
+                                        .ok()?;
+                                    if raw.is_empty() {
+                                        return None;
                                     }
-                                    break;
-                                }
-                            };
+                                    Some(normalize_image_for_whatsapp(raw))
+                                })
+                                .await
+                                .ok()??;
 
-                            let raw_bytes = match resp.body_mut().with_config().limit(MAX_IMAGE_BYTES).read_to_vec() {
-                                Ok(b) if !b.is_empty() => b,
-                                _ => {
-                                    if uploaded_photos.is_empty() {
-                                        ctx.reply_quoting("Foto TikTok kosong.").await?;
-                                        return Ok(());
-                                    }
-                                    break;
-                                }
-                            };
-
-                            let (img_bytes, mimetype) = normalize_image_for_whatsapp(raw_bytes);
-                            let upload = ctx
-                                .client
-                                .upload(img_bytes, MediaType::Image, Default::default())
-                                .await?;
-
-                            uploaded_photos.push(UploadedPhoto { mimetype, upload });
+                                let upload = client
+                                    .upload(img_bytes, MediaType::Image, Default::default())
+                                    .await
+                                    .ok()?;
+                                Some((idx, UploadedPhoto { mimetype, upload }))
+                            });
                         }
+
+                        let mut indexed: Vec<(usize, UploadedPhoto)> = Vec::with_capacity(photo_urls.len());
+                        while let Some(res) = join_set.join_next().await {
+                            if let Ok(Some(pair)) = res {
+                                indexed.push(pair);
+                            }
+                        }
+                        indexed.sort_by_key(|(idx, _)| *idx);
+                        let mut uploaded_photos: Vec<UploadedPhoto> =
+                            indexed.into_iter().map(|(_, p)| p).collect();
 
                         if uploaded_photos.is_empty() {
                             ctx.reply_quoting("Gagal mengunduh foto slide TikTok.").await?;

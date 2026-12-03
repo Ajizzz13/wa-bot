@@ -157,6 +157,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Scheduler pengecekan rutin: akses jadwal, owner, dan client aktif.
     let scheds_for_sched = Arc::clone(&registry.bot_ctx.schedules);
     let owners_for_sched = Arc::clone(&registry.bot_ctx.extra_owners);
+    let auto_update_flag = Arc::clone(&registry.bot_ctx.auto_update);
+    let http_for_updater = registry.bot_ctx.http.clone();
     let client_slot: Arc<Mutex<Option<Arc<whatsapp_rust::prelude::Client>>>> =
         Arc::new(Mutex::new(None));
 
@@ -178,10 +180,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let client_slot = Arc::clone(&client_slot);
             let scheds_for_sched = Arc::clone(&scheds_for_sched);
             let owners_for_sched = Arc::clone(&owners_for_sched);
+            let auto_update_flag = Arc::clone(&auto_update_flag);
+            let http_for_updater = http_for_updater.clone();
             move |client| {
                 let client_slot = Arc::clone(&client_slot);
                 let scheds_for_sched = Arc::clone(&scheds_for_sched);
                 let owners_for_sched = Arc::clone(&owners_for_sched);
+                let auto_update_flag = Arc::clone(&auto_update_flag);
+                let http_for_updater = http_for_updater.clone();
                 async move {
                     eprintln!("\n[+] Berhasil terhubung ke WhatsApp!");
                     if let Ok(mut slot) = client_slot.lock() {
@@ -191,9 +197,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         std::sync::atomic::AtomicBool::new(false);
                     if !STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
                         tokio::spawn(commands::online::run_scheduler(
-                            client_slot,
+                            Arc::clone(&client_slot),
                             scheds_for_sched,
+                            Arc::clone(&owners_for_sched),
+                        ));
+                        tokio::spawn(commands::autoupdate::run_auto_updater(
+                            client_slot,
+                            auto_update_flag,
                             owners_for_sched,
+                            http_for_updater,
                         ));
                     }
                 }

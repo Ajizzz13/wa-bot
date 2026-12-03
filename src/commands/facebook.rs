@@ -177,50 +177,40 @@ impl Command for Facebook {
             let _media_heap = super::MediaHeapGuard;
 
             {
-                let extracted = match try_extract_native(url) {
+                let agent = bot.http.clone();
+                let url_owned = url.to_string();
+                let extracted = tokio::task::spawn_blocking(move || {
+                    try_extract_native(&url_owned).or_else(|| try_extract_fallback(&url_owned))
+                })
+                .await
+                .ok()
+                .flatten();
+
+                let extracted = match extracted {
                     Some(res) => res,
-                    None => match try_extract_fallback(url) {
-                        Some(res) => res,
-                        None => {
-                            ctx.reply_quoting("❌ Gagal mengekstrak video Facebook. Pastikan video bersifat publik dan tidak dibatasi login/usia.").await?;
-                            return Ok(());
-                        }
-                    },
-                };
-
-                let agent: ureq::Agent = ureq::config::Config::builder()
-                    .build()
-                    .into();
-
-                let mut stream_resp = match agent
-                    .get(&extracted.stream_url)
-                    .header("User-Agent", USER_AGENT)
-                    .call()
-                {
-                    Ok(r) => r,
-                    Err(e) => {
-                        ctx.reply_quoting(format!("❌ Gagal mengunduh stream video Facebook: {e}")).await?;
+                    None => {
+                        ctx.reply_quoting("Gagal mengekstrak video Facebook. Pastikan video bersifat publik.").await?;
                         return Ok(());
                     }
                 };
 
-                let video_bytes = match stream_resp
-                    .body_mut()
-                    .with_config()
-                    .limit(MAX_VIDEO_BYTES)
-                    .read_to_vec()
+                let upload = match super::stream_download_and_upload(
+                    &ctx.client,
+                    agent,
+                    extracted.stream_url,
+                    USER_AGENT,
+                    None,
+                    MAX_VIDEO_BYTES,
+                    MediaType::Video,
+                )
+                .await
                 {
-                    Ok(b) => b,
+                    Ok(u) => u,
                     Err(e) => {
-                        ctx.reply_quoting(format!("❌ Video terlalu besar (>60 MB) atau koneksi terputus: {e}")).await?;
+                        ctx.reply_quoting(format!("Gagal mengunduh video Facebook: {e}")).await?;
                         return Ok(());
                     }
                 };
-
-                let upload = ctx
-                    .client
-                    .upload(video_bytes, MediaType::Video, Default::default())
-                    .await?;
 
                 let mut video = wa::message::VideoMessage::default();
                 video.url = Some(upload.url);
@@ -231,7 +221,7 @@ impl Command for Facebook {
                 video.file_length = Some(upload.file_length);
                 video.media_key_timestamp = Some(upload.media_key_timestamp);
                 video.mimetype = Some("video/mp4".to_string());
-                video.caption = Some(format!("🎬 *{}*", extracted.title));
+                video.caption = Some(format!("*{}*", extracted.title));
 
                 let mut message = wa::Message::default();
                 message.video_message = MessageField::some(video);

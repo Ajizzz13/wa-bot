@@ -306,8 +306,11 @@ fn extract_media_from_html(html: &str, shortcode: &str) -> Option<ExtractedIgPos
     None
 }
 
-fn try_extract_from_web_html(original_url: &str, shortcode: &str) -> Option<ExtractedIgPost> {
-    let agent: ureq::Agent = ureq::config::Config::builder().build().into();
+fn try_extract_from_web_html(
+    agent: &ureq::Agent,
+    original_url: &str,
+    shortcode: &str,
+) -> Option<ExtractedIgPost> {
     let kind_path = if original_url.contains("/reel/") || original_url.contains("/reels/") {
         "reel"
     } else {
@@ -337,8 +340,7 @@ fn try_extract_from_web_html(original_url: &str, shortcode: &str) -> Option<Extr
     extract_media_from_html(&html, shortcode)
 }
 
-fn try_native_info_api(pk: u64) -> Option<ExtractedIgPost> {
-    let agent: ureq::Agent = ureq::config::Config::builder().build().into();
+fn try_native_info_api(agent: &ureq::Agent, pk: u64) -> Option<ExtractedIgPost> {
     let url = format!("https://i.instagram.com/api/v1/media/{pk}/info/");
     let mut resp = agent
         .get(&url)
@@ -401,8 +403,7 @@ fn extract_og_meta(html: &str) -> Option<ExtractedIgPost> {
     None
 }
 
-fn try_extract_from_og_meta(shortcode: &str) -> Option<ExtractedIgPost> {
-    let agent: ureq::Agent = ureq::config::Config::builder().build().into();
+fn try_extract_from_og_meta(agent: &ureq::Agent, shortcode: &str) -> Option<ExtractedIgPost> {
     let url = format!("https://www.instagram.com/p/{shortcode}/");
     let mut resp = agent
         .get(&url)
@@ -604,9 +605,17 @@ impl Command for Instagram {
                 .expect("media semaphore must remain open");
             let _media_heap = super::MediaHeapGuard;
 
-            let post = try_extract_from_web_html(url, shortcode)
-                .or_else(|| id_to_pk(shortcode).and_then(try_native_info_api))
-                .or_else(|| try_extract_from_og_meta(shortcode));
+            let agent = bot.http.clone();
+            let url_owned = url.to_string();
+            let sc_owned = shortcode.to_string();
+            let post = tokio::task::spawn_blocking(move || {
+                try_extract_from_web_html(&agent, &url_owned, &sc_owned)
+                    .or_else(|| id_to_pk(&sc_owned).and_then(|pk| try_native_info_api(&agent, pk)))
+                    .or_else(|| try_extract_from_og_meta(&agent, &sc_owned))
+            })
+            .await
+            .ok()
+            .flatten();
 
             let post = match post {
                 Some(p) if !p.items.is_empty() => p,
@@ -617,74 +626,88 @@ impl Command for Instagram {
             };
             crate::media_memory_checkpoint("ig extracted");
 
-            let agent: ureq::Agent = ureq::config::Config::builder().build().into();
-            let mut uploaded_items: Vec<UploadedIgItem> = Vec::with_capacity(post.items.len());
+            // Paralelkan unduh + konversi + upload hingga 4 slide sekaligus (hemat waktu 3-4x)
+            let slide_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
+            let mut join_set = tokio::task::JoinSet::new();
 
-            for item in &post.items {
-                let mut stream_resp = match agent
-                    .get(&item.url)
-                    .header("User-Agent", USER_AGENT)
-                    .header("Referer", "https://www.instagram.com/")
-                    .call()
-                {
-                    Ok(r) => r,
-                    Err(e) => {
-                        if uploaded_items.is_empty() {
-                            ctx.reply_quoting(format!("Gagal mengunduh media Instagram: {e}")).await?;
-                            return Ok(());
+            for (idx, item) in post.items.iter().cloned().enumerate() {
+                let sem = std::sync::Arc::clone(&slide_sem);
+                let client = std::sync::Arc::clone(&ctx.client);
+                let agent = bot.http.clone();
+                join_set.spawn(async move {
+                    let _permit = sem.acquire_owned().await.ok()?;
+                    match item.kind {
+                        IgMediaKind::Video => {
+                            let upload = super::stream_download_and_upload(
+                                &client,
+                                agent,
+                                item.url,
+                                USER_AGENT,
+                                Some("https://www.instagram.com/"),
+                                MAX_VIDEO_BYTES,
+                                MediaType::Video,
+                            )
+                            .await
+                            .ok()?;
+                            Some((
+                                idx,
+                                UploadedIgItem {
+                                    kind: IgMediaKind::Video,
+                                    mimetype: "video/mp4",
+                                    slide_number: item.slide_number,
+                                    upload,
+                                },
+                            ))
                         }
-                        break;
-                    }
-                };
+                        IgMediaKind::Image => {
+                            let (img_bytes, mime) = tokio::task::spawn_blocking(move || {
+                                let mut resp = agent
+                                    .get(&item.url)
+                                    .header("User-Agent", USER_AGENT)
+                                    .header("Referer", "https://www.instagram.com/")
+                                    .call()
+                                    .ok()?;
+                                let raw = resp
+                                    .body_mut()
+                                    .with_config()
+                                    .limit(MAX_IMAGE_BYTES)
+                                    .read_to_vec()
+                                    .ok()?;
+                                if raw.is_empty() {
+                                    return None;
+                                }
+                                Some(normalize_image_for_whatsapp(raw))
+                            })
+                            .await
+                            .ok()??;
 
-                let limit = match item.kind {
-                    IgMediaKind::Video => MAX_VIDEO_BYTES,
-                    IgMediaKind::Image => MAX_IMAGE_BYTES,
-                };
-
-                let raw_bytes = match stream_resp.body_mut().with_config().limit(limit).read_to_vec() {
-                    Ok(b) if !b.is_empty() => b,
-                    Ok(_) => {
-                        if uploaded_items.is_empty() {
-                            ctx.reply_quoting("Stream media Instagram kosong.").await?;
-                            return Ok(());
+                            let upload = client
+                                .upload(img_bytes, MediaType::Image, Default::default())
+                                .await
+                                .ok()?;
+                            Some((
+                                idx,
+                                UploadedIgItem {
+                                    kind: IgMediaKind::Image,
+                                    mimetype: mime,
+                                    slide_number: item.slide_number,
+                                    upload,
+                                },
+                            ))
                         }
-                        break;
                     }
-                    Err(e) => {
-                        if uploaded_items.is_empty() {
-                            ctx.reply_quoting(format!("Gagal membaca media Instagram: {e}")).await?;
-                            return Ok(());
-                        }
-                        break;
-                    }
-                };
-
-                let (upload, mimetype) = match item.kind {
-                    IgMediaKind::Video => {
-                        let up = ctx
-                            .client
-                            .upload(raw_bytes, MediaType::Video, Default::default())
-                            .await?;
-                        (up, "video/mp4")
-                    }
-                    IgMediaKind::Image => {
-                        let (img_bytes, mime) = normalize_image_for_whatsapp(raw_bytes);
-                        let up = ctx
-                            .client
-                            .upload(img_bytes, MediaType::Image, Default::default())
-                            .await?;
-                        (up, mime)
-                    }
-                };
-
-                uploaded_items.push(UploadedIgItem {
-                    kind: item.kind,
-                    mimetype,
-                    slide_number: item.slide_number,
-                    upload,
                 });
             }
+
+            let mut indexed_items: Vec<(usize, UploadedIgItem)> = Vec::with_capacity(post.items.len());
+            while let Some(res) = join_set.join_next().await {
+                if let Ok(Some(pair)) = res {
+                    indexed_items.push(pair);
+                }
+            }
+            indexed_items.sort_by_key(|(idx, _)| *idx);
+            let mut uploaded_items: Vec<UploadedIgItem> =
+                indexed_items.into_iter().map(|(_, item)| item).collect();
 
             if uploaded_items.is_empty() {
                 ctx.reply_quoting("Gagal mengunduh media Instagram.").await?;

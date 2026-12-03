@@ -64,7 +64,7 @@ impl Command for Help {
             let visible_total = if is_user_owner {
                 bot.commands.len()
             } else {
-                bot.commands.len().saturating_sub(3)
+                bot.commands.len().saturating_sub(4)
             };
 
             let owner_block = if is_user_owner {
@@ -74,7 +74,9 @@ impl Command for Help {
                  • `/online watch <id> <interval>` — Jadwal cek FF\n\
                  • `/online watch list` / `stop` — Kelola jadwal\n\
                  • `/private on|off` — Atur akses grup\n\
-                 • `/owner add|del|list` — Kelola owner\n"
+                 • `/owner add|del|list` — Kelola owner\n\
+                 • `/autoupdate on|off` — Toggle auto-update\n\
+                 • `/update now` — Update manual sekarang\n"
             } else {
                 ""
             };

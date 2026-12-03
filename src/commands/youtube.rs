@@ -7,10 +7,18 @@ use super::{BotContext, BoxFut, Command, CommandResult};
 
 pub struct Youtube;
 
-const ANDROID_UA: &str = "com.google.android.youtube/21.26.364 (Linux; U; Android 11) gzip";
-const IOS_UA: &str = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
-const MAX_VIDEO_BYTES: u64 = 60 * 1024 * 1024; // 60 MB batas WhatsApp
-const MAX_AUDIO_BYTES: u64 = 30 * 1024 * 1024; // 30 MB batas audio
+pub const ANDROID_UA: &str = "com.google.android.youtube/21.26.364 (Linux; U; Android 11) gzip";
+pub const IOS_UA: &str = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
+pub const MAX_VIDEO_BYTES: u64 = 60 * 1024 * 1024; // 60 MB batas WhatsApp
+pub const MAX_AUDIO_BYTES: u64 = 30 * 1024 * 1024; // 30 MB batas audio
+
+pub struct ResolvedYtStream {
+    pub title: String,
+    pub url: String,
+    pub mime: String,
+    pub user_agent: &'static str,
+    pub is_audio_only: bool,
+}
 
 pub fn extract_video_id(url: &str) -> Option<String> {
     let url = url.trim();
@@ -38,7 +46,7 @@ pub fn extract_video_id(url: &str) -> Option<String> {
     None
 }
 
-fn fetch_innertube_player(agent: &ureq::Agent, video_id: &str) -> Result<(String, Value), String> {
+fn fetch_innertube_android(agent: &ureq::Agent, video_id: &str) -> Result<(String, Value), String> {
     let payload = serde_json::json!({
         "videoId": video_id,
         "context": {
@@ -93,100 +101,6 @@ fn fetch_innertube_player(agent: &ureq::Agent, video_id: &str) -> Result<(String
         .to_string();
 
     Ok((title, json_val))
-}
-
-pub fn download_native_innertube(video_id: &str) -> Result<(String, Vec<u8>), String> {
-    let agent: ureq::Agent = ureq::config::Config::builder().build().into();
-    let (title, json_val) = fetch_innertube_player(&agent, video_id)?;
-
-    let formats = json_val
-        .get("streamingData")
-        .and_then(|s| s.get("formats"))
-        .and_then(|f| f.as_array())
-        .ok_or_else(|| "tidak ada format stream langsung".to_string())?;
-
-    let mut stream_url: Option<String> = None;
-    for fmt in formats {
-        let mime = fmt.get("mimeType").and_then(|m| m.as_str()).unwrap_or("");
-        if mime.contains("mp4") {
-            if let Some(u) = fmt.get("url").and_then(|u| u.as_str()) {
-                stream_url = Some(u.to_string());
-                break;
-            }
-        }
-    }
-    if stream_url.is_none() {
-        for fmt in formats {
-            if let Some(u) = fmt.get("url").and_then(|u| u.as_str()) {
-                stream_url = Some(u.to_string());
-                break;
-            }
-        }
-    }
-
-    let stream_url = stream_url.ok_or_else(|| "format tidak memiliki URL direct".to_string())?;
-
-    let mut stream_resp = agent
-        .get(&stream_url)
-        .header("User-Agent", ANDROID_UA)
-        .call()
-        .map_err(|e| format!("gagal mengunduh stream: {e}"))?;
-
-    let bytes = stream_resp
-        .body_mut()
-        .with_config()
-        .limit(MAX_VIDEO_BYTES)
-        .read_to_vec()
-        .map_err(|e| format!("gagal membaca buffer video: {e}"))?;
-
-    if bytes.is_empty() {
-        return Err("buffer video kosong".to_string());
-    }
-
-    Ok((title, bytes))
-}
-
-/// Pilih URL stream audio-only terbaik dari `adaptiveFormats`.
-/// Prioritas: `audio/mp4` (AAC) dengan bitrate terbaik, lalu `audio/webm` (Opus).
-pub fn pick_best_audio_stream(json_val: &Value) -> Option<(String, String)> {
-    let adaptive = json_val
-        .get("streamingData")?
-        .get("adaptiveFormats")?
-        .as_array()?;
-
-    let mut best_mp4: Option<(u64, String)> = None;
-    let mut best_other: Option<(u64, String, String)> = None;
-
-    for fmt in adaptive {
-        let mime = fmt.get("mimeType").and_then(|m| m.as_str()).unwrap_or("");
-        if !mime.starts_with("audio/") {
-            continue;
-        }
-        let Some(url) = fmt.get("url").and_then(|u| u.as_str()).filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        let bitrate = fmt
-            .get("averageBitrate")
-            .or_else(|| fmt.get("bitrate"))
-            .and_then(|b| b.as_u64())
-            .unwrap_or(0);
-
-        if mime.starts_with("audio/mp4") {
-            if best_mp4.as_ref().is_none_or(|(b, _)| bitrate > *b) {
-                best_mp4 = Some((bitrate, url.to_string()));
-            }
-        } else {
-            let base_mime = mime.split(';').next().unwrap_or("audio/webm").to_string();
-            if best_other.as_ref().is_none_or(|(b, _, _)| bitrate > *b) {
-                best_other = Some((bitrate, url.to_string(), base_mime));
-            }
-        }
-    }
-
-    if let Some((_, url)) = best_mp4 {
-        return Some((url, "audio/mp4".to_string()));
-    }
-    best_other.map(|(_, url, mime)| (url, mime))
 }
 
 fn fetch_innertube_ios(agent: &ureq::Agent, video_id: &str) -> Result<(String, Value), String> {
@@ -245,35 +159,102 @@ fn fetch_innertube_ios(agent: &ureq::Agent, video_id: &str) -> Result<(String, V
     Ok((title, json_val))
 }
 
-/// Unduh stream audio-only dari YouTube InnerTube (klien iOS menyediakan URL adaptiveFormats audio-only langsung).
-/// Jika klien iOS gagal, fallback ke stream Android lalu diekstrak audionya lewat ffmpeg.
-pub fn download_audio_innertube(video_id: &str) -> Result<(String, Vec<u8>, String), String> {
-    let agent: ureq::Agent = ureq::config::Config::builder().build().into();
+pub fn resolve_video_stream(agent: &ureq::Agent, video_id: &str) -> Result<ResolvedYtStream, String> {
+    let (title, json_val) = fetch_innertube_android(agent, video_id)?;
 
-    if let Ok((title, json_val)) = fetch_innertube_ios(&agent, video_id) {
-        if let Some((stream_url, mime)) = pick_best_audio_stream(&json_val) {
-            if let Ok(mut stream_resp) = agent
-                .get(&stream_url)
-                .header("User-Agent", IOS_UA)
-                .call()
-            {
-                if let Ok(bytes) = stream_resp
-                    .body_mut()
-                    .with_config()
-                    .limit(MAX_AUDIO_BYTES)
-                    .read_to_vec()
-                {
-                    if !bytes.is_empty() {
-                        return Ok((title, bytes, mime));
-                    }
-                }
+    let formats = json_val
+        .get("streamingData")
+        .and_then(|s| s.get("formats"))
+        .and_then(|f| f.as_array())
+        .ok_or_else(|| "tidak ada format stream langsung".to_string())?;
+
+    let mut stream_url: Option<String> = None;
+    for fmt in formats {
+        let mime = fmt.get("mimeType").and_then(|m| m.as_str()).unwrap_or("");
+        if mime.contains("mp4") {
+            if let Some(u) = fmt.get("url").and_then(|u| u.as_str()) {
+                stream_url = Some(u.to_string());
+                break;
+            }
+        }
+    }
+    if stream_url.is_none() {
+        for fmt in formats {
+            if let Some(u) = fmt.get("url").and_then(|u| u.as_str()) {
+                stream_url = Some(u.to_string());
+                break;
             }
         }
     }
 
-    // Fallback terakhir: unduh muxed Android MP4 lalu ffmpeg membuang track video (-vn) menjadi MP3 murni
-    let (title, bytes) = download_native_innertube(video_id)?;
-    Ok((title, bytes, "video/mp4".to_string()))
+    let url = stream_url.ok_or_else(|| "format tidak memiliki URL direct".to_string())?;
+    Ok(ResolvedYtStream {
+        title,
+        url,
+        mime: "video/mp4".to_string(),
+        user_agent: ANDROID_UA,
+        is_audio_only: false,
+    })
+}
+
+/// Pilih URL stream audio-only terbaik dari `adaptiveFormats`.
+/// Prioritas: `audio/mp4` (AAC) dengan bitrate terbaik, lalu `audio/webm` (Opus).
+pub fn pick_best_audio_stream(json_val: &Value) -> Option<(String, String)> {
+    let adaptive = json_val
+        .get("streamingData")?
+        .get("adaptiveFormats")?
+        .as_array()?;
+
+    let mut best_mp4: Option<(u64, String)> = None;
+    let mut best_other: Option<(u64, String, String)> = None;
+
+    for fmt in adaptive {
+        let mime = fmt.get("mimeType").and_then(|m| m.as_str()).unwrap_or("");
+        if !mime.starts_with("audio/") {
+            continue;
+        }
+        let Some(url) = fmt.get("url").and_then(|u| u.as_str()).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let bitrate = fmt
+            .get("averageBitrate")
+            .or_else(|| fmt.get("bitrate"))
+            .and_then(|b| b.as_u64())
+            .unwrap_or(0);
+
+        if mime.starts_with("audio/mp4") {
+            if best_mp4.as_ref().is_none_or(|(b, _)| bitrate > *b) {
+                best_mp4 = Some((bitrate, url.to_string()));
+            }
+        } else {
+            let base_mime = mime.split(';').next().unwrap_or("audio/webm").to_string();
+            if best_other.as_ref().is_none_or(|(b, _, _)| bitrate > *b) {
+                best_other = Some((bitrate, url.to_string(), base_mime));
+            }
+        }
+    }
+
+    if let Some((_, url)) = best_mp4 {
+        return Some((url, "audio/mp4".to_string()));
+    }
+    best_other.map(|(_, url, mime)| (url, mime))
+}
+
+/// Resolve stream audio-only terbaik (prioritas iOS adaptiveFormats audio/mp4, fallback Android muxed MP4).
+pub fn resolve_audio_stream(agent: &ureq::Agent, video_id: &str) -> Result<ResolvedYtStream, String> {
+    if let Ok((title, json_val)) = fetch_innertube_ios(agent, video_id) {
+        if let Some((url, mime)) = pick_best_audio_stream(&json_val) {
+            return Ok(ResolvedYtStream {
+                title,
+                url,
+                mime,
+                user_agent: IOS_UA,
+                is_audio_only: true,
+            });
+        }
+    }
+
+    resolve_video_stream(agent, video_id)
 }
 
 impl Command for Youtube {
@@ -319,18 +300,41 @@ impl Command for Youtube {
                 .expect("media semaphore must remain open");
             let _media_heap = super::MediaHeapGuard;
 
-            let (title, video_bytes) = match download_native_innertube(&video_id) {
-                Ok(res) => res,
+            let agent = bot.http.clone();
+            let vid_owned = video_id.clone();
+            let resolved = match tokio::task::spawn_blocking(move || {
+                resolve_video_stream(&agent, &vid_owned)
+            })
+            .await
+            {
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => {
+                    ctx.reply_quoting(format!("Gagal mengekstrak video: {e}")).await?;
+                    return Ok(());
+                }
+                Err(e) => {
+                    ctx.reply_quoting(format!("Gagal memproses video: {e}")).await?;
+                    return Ok(());
+                }
+            };
+
+            let upload = match super::stream_download_and_upload(
+                &ctx.client,
+                bot.http.clone(),
+                resolved.url,
+                resolved.user_agent,
+                None,
+                MAX_VIDEO_BYTES,
+                MediaType::Video,
+            )
+            .await
+            {
+                Ok(u) => u,
                 Err(e) => {
                     ctx.reply_quoting(format!("Gagal mengunduh video: {e}")).await?;
                     return Ok(());
                 }
             };
-
-            let upload = ctx
-                .client
-                .upload(video_bytes, MediaType::Video, Default::default())
-                .await?;
 
             let mut video = wa::message::VideoMessage::default();
             video.url = Some(upload.url);
@@ -341,7 +345,7 @@ impl Command for Youtube {
             video.file_length = Some(upload.file_length);
             video.media_key_timestamp = Some(upload.media_key_timestamp);
             video.mimetype = Some("video/mp4".to_string());
-            video.caption = Some(format!("*{title}*"));
+            video.caption = Some(format!("*{}*", resolved.title));
 
             let mut message = wa::Message::default();
             message.video_message = MessageField::some(video);

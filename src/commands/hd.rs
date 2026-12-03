@@ -1,5 +1,4 @@
 use std::io::Cursor;
-use std::time::Duration;
 
 use regex::Regex;
 use serde_json::Value;
@@ -129,12 +128,11 @@ fn detect_output_mime(bytes: &[u8]) -> &'static str {
     }
 }
 
-fn upscale_via_iloveimg(input_bytes: Vec<u8>, multiplier: u8) -> Result<(Vec<u8>, &'static str, u8), String> {
-    let agent: ureq::Agent = ureq::config::Config::builder()
-        .timeout_global(Some(Duration::from_secs(60)))
-        .build()
-        .into();
-
+fn upscale_via_iloveimg(
+    agent: &ureq::Agent,
+    input_bytes: Vec<u8>,
+    multiplier: u8,
+) -> Result<(Vec<u8>, &'static str, u8), String> {
     // 1. Ambil session token, taskId, dan server dari halaman upscale-image
     let mut page_resp = agent
         .get("https://www.iloveimg.com/upscale-image")
@@ -336,10 +334,19 @@ impl Command for Hd {
             };
             crate::media_memory_checkpoint("hd downloaded");
 
-            let (hd_bytes, mimetype, used_mult) = match upscale_via_iloveimg(raw_bytes, multiplier) {
-                Ok(res) => res,
-                Err(e) => {
+            let agent = bot.http.clone();
+            let (hd_bytes, mimetype, used_mult) = match tokio::task::spawn_blocking(move || {
+                upscale_via_iloveimg(&agent, raw_bytes, multiplier)
+            })
+            .await
+            {
+                Ok(Ok(res)) => res,
+                Ok(Err(e)) => {
                     ctx.reply_quoting(format!("Gagal upscale gambar: {e}")).await?;
+                    return Ok(());
+                }
+                Err(e) => {
+                    ctx.reply_quoting(format!("Gagal memproses gambar: {e}")).await?;
                     return Ok(());
                 }
             };
