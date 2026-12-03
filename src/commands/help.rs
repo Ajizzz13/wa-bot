@@ -97,6 +97,7 @@ impl Command for Help {
                  ────────────────\n\
                  • `/s [atas | bawah]` — Buat stiker\n\
                  • `/brat <teks>` — Stiker teks Brat\n\
+                 • `/hd [2x|4x]` — Upscale gambar HD\n\
                  • `/rvo` — Buka media 1x lihat\n\n\
                  *SYSTEM*\n\
                  ────────────────\n\

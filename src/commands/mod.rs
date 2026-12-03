@@ -10,6 +10,7 @@ use whatsapp_rust::prelude::MessageExt;
 
 pub mod brat;
 pub mod facebook;
+pub mod hd;
 pub mod help;
 pub mod instagram;
 pub mod ping;
@@ -283,6 +284,7 @@ impl CommandRegistry {
             Box::new(owner::Owner),
             Box::new(online::Online),
             Box::new(rvo::Rvo),
+            Box::new(hd::Hd),
         ];
 
         let meta = cmd_list
