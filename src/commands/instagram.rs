@@ -4,9 +4,8 @@ use regex::Regex;
 use serde_json::Value;
 use whatsapp_rust::bot::MessageContext;
 use whatsapp_rust::prelude::*;
-use whatsapp_rust::wacore::download::MediaType;
-use whatsapp_rust::wacore::proto_helpers::wrap_as_album_child;
 use whatsapp_rust::upload::UploadResponse;
+use whatsapp_rust::wacore::download::MediaType;
 
 use super::{BotContext, BoxFut, Command, CommandResult};
 
@@ -58,21 +57,6 @@ fn extract_shortcode(url: &str) -> Option<&str> {
             let code = code.trim_matches('/');
             if !code.is_empty() {
                 return Some(code);
-            }
-        }
-    }
-    None
-}
-
-fn extract_img_index(url: &str) -> Option<usize> {
-    let query = url.split('?').nth(1)?;
-    let query = query.split('#').next().unwrap_or(query);
-    for pair in query.split('&') {
-        if let Some(val) = pair.strip_prefix("img_index=") {
-            if let Ok(idx) = val.parse::<usize>() {
-                if idx >= 1 {
-                    return Some(idx);
-                }
             }
         }
     }
@@ -162,7 +146,7 @@ fn extract_single_item(obj: &Value, slide_number: Option<usize>) -> Option<IgMed
     None
 }
 
-fn parse_media_object(obj: &Value, img_index: Option<usize>) -> Option<ExtractedIgPost> {
+fn parse_media_object(obj: &Value) -> Option<ExtractedIgPost> {
     let author = obj
         .get("user")
         .or_else(|| obj.get("owner"))
@@ -186,23 +170,14 @@ fn parse_media_object(obj: &Value, img_index: Option<usize>) -> Option<Extracted
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
+    // Selalu ambil semua slide carousel (maks. MAX_CAROUSEL_ITEMS) agar bisa dikirim sebagai carousel
     if let Some(carousel) = obj.get("carousel_media").and_then(|v| v.as_array()) {
         if !carousel.is_empty() {
             let total = carousel.len();
             let mut items = Vec::new();
-            if let Some(idx) = img_index {
-                let zero_based = idx.saturating_sub(1);
-                if let Some(target) = carousel.get(zero_based) {
-                    if let Some(item) = extract_single_item(target, Some(idx)) {
-                        items.push(item);
-                    }
-                }
-            }
-            if items.is_empty() {
-                for (i, slide) in carousel.iter().take(MAX_CAROUSEL_ITEMS).enumerate() {
-                    if let Some(item) = extract_single_item(slide, Some(i + 1)) {
-                        items.push(item);
-                    }
+            for (i, slide) in carousel.iter().take(MAX_CAROUSEL_ITEMS).enumerate() {
+                if let Some(item) = extract_single_item(slide, Some(i + 1)) {
+                    items.push(item);
                 }
             }
             if !items.is_empty() {
@@ -224,20 +199,10 @@ fn parse_media_object(obj: &Value, img_index: Option<usize>) -> Option<Extracted
         if !edges.is_empty() {
             let total = edges.len();
             let mut items = Vec::new();
-            if let Some(idx) = img_index {
-                let zero_based = idx.saturating_sub(1);
-                if let Some(node) = edges.get(zero_based).and_then(|e| e.get("node")) {
-                    if let Some(item) = extract_single_item(node, Some(idx)) {
+            for (i, edge) in edges.iter().take(MAX_CAROUSEL_ITEMS).enumerate() {
+                if let Some(node) = edge.get("node") {
+                    if let Some(item) = extract_single_item(node, Some(i + 1)) {
                         items.push(item);
-                    }
-                }
-            }
-            if items.is_empty() {
-                for (i, edge) in edges.iter().take(MAX_CAROUSEL_ITEMS).enumerate() {
-                    if let Some(node) = edge.get("node") {
-                        if let Some(item) = extract_single_item(node, Some(i + 1)) {
-                            items.push(item);
-                        }
                     }
                 }
             }
@@ -300,11 +265,7 @@ fn find_media_in_json<'a>(val: &'a Value, shortcode: &str) -> Option<&'a Value> 
     }
 }
 
-fn extract_media_from_html(
-    html: &str,
-    shortcode: &str,
-    img_index: Option<usize>,
-) -> Option<ExtractedIgPost> {
+fn extract_media_from_html(html: &str, shortcode: &str) -> Option<ExtractedIgPost> {
     let mut cursor = html;
     let marker = r#"<script type="application/json""#;
 
@@ -335,7 +296,7 @@ fn extract_media_from_html(
 
         if let Ok(parsed) = serde_json::from_str::<Value>(json_str) {
             if let Some(media_obj) = find_media_in_json(&parsed, shortcode) {
-                if let Some(post) = parse_media_object(media_obj, img_index) {
+                if let Some(post) = parse_media_object(media_obj) {
                     return Some(post);
                 }
             }
@@ -345,11 +306,7 @@ fn extract_media_from_html(
     None
 }
 
-fn try_extract_from_web_html(
-    original_url: &str,
-    shortcode: &str,
-    img_index: Option<usize>,
-) -> Option<ExtractedIgPost> {
+fn try_extract_from_web_html(original_url: &str, shortcode: &str) -> Option<ExtractedIgPost> {
     let agent: ureq::Agent = ureq::config::Config::builder().build().into();
     let kind_path = if original_url.contains("/reel/") || original_url.contains("/reels/") {
         "reel"
@@ -377,10 +334,10 @@ fn try_extract_from_web_html(
         .read_to_string()
         .ok()?;
 
-    extract_media_from_html(&html, shortcode, img_index)
+    extract_media_from_html(&html, shortcode)
 }
 
-fn try_native_info_api(pk: u64, img_index: Option<usize>) -> Option<ExtractedIgPost> {
+fn try_native_info_api(pk: u64) -> Option<ExtractedIgPost> {
     let agent: ureq::Agent = ureq::config::Config::builder().build().into();
     let url = format!("https://i.instagram.com/api/v1/media/{pk}/info/");
     let mut resp = agent
@@ -399,7 +356,7 @@ fn try_native_info_api(pk: u64, img_index: Option<usize>) -> Option<ExtractedIgP
         .ok()?;
     let val: Value = serde_json::from_str(&buf).ok()?;
     let first = val.get("items")?.as_array()?.first()?;
-    parse_media_object(first, img_index)
+    parse_media_object(first)
 }
 
 fn extract_og_meta(html: &str) -> Option<ExtractedIgPost> {
@@ -488,17 +445,11 @@ fn normalize_image_for_whatsapp(bytes: Vec<u8>) -> (Vec<u8>, &'static str) {
     (bytes, "image/jpeg")
 }
 
-fn build_caption(post: &ExtractedIgPost, slide_number: Option<usize>, is_album: bool) -> String {
+fn build_caption(post: &ExtractedIgPost) -> String {
     let mut header = match &post.author {
         Some(user) => format!("*Instagram* • @{user}"),
         None => "*Instagram*".to_string(),
     };
-
-    if !is_album && post.total_slides > 1 {
-        if let Some(slide) = slide_number {
-            header.push_str(&format!(" • {slide}/{}", post.total_slides));
-        }
-    }
 
     if let Some(cap) = &post.caption {
         let trimmed: String = cap.chars().take(300).collect();
@@ -509,37 +460,105 @@ fn build_caption(post: &ExtractedIgPost, slide_number: Option<usize>, is_album: 
     header
 }
 
-fn build_media_message(item: UploadedIgItem, caption: Option<String>) -> wa::Message {
-    let mut message = wa::Message::default();
-    match item.kind {
-        IgMediaKind::Video => {
-            let mut video = wa::message::VideoMessage::default();
-            video.url = Some(item.upload.url);
-            video.direct_path = Some(item.upload.direct_path);
-            video.media_key = Some(item.upload.media_key.to_vec());
-            video.file_enc_sha256 = Some(item.upload.file_enc_sha256.to_vec());
-            video.file_sha256 = Some(item.upload.file_sha256.to_vec());
-            video.file_length = Some(item.upload.file_length);
-            video.media_key_timestamp = Some(item.upload.media_key_timestamp);
-            video.mimetype = Some(item.mimetype.to_string());
-            video.caption = caption;
-            message.video_message = MessageField::some(video);
+fn build_image_proto(upload: UploadResponse, mimetype: &'static str, caption: Option<String>) -> wa::message::ImageMessage {
+    let mut img_msg = wa::message::ImageMessage::default();
+    img_msg.url = Some(upload.url);
+    img_msg.direct_path = Some(upload.direct_path);
+    img_msg.media_key = Some(upload.media_key.to_vec());
+    img_msg.file_enc_sha256 = Some(upload.file_enc_sha256.to_vec());
+    img_msg.file_sha256 = Some(upload.file_sha256.to_vec());
+    img_msg.file_length = Some(upload.file_length);
+    img_msg.media_key_timestamp = Some(upload.media_key_timestamp);
+    img_msg.mimetype = Some(mimetype.to_string());
+    img_msg.caption = caption;
+    img_msg
+}
+
+fn build_video_proto(upload: UploadResponse, mimetype: &'static str, caption: Option<String>) -> wa::message::VideoMessage {
+    let mut video = wa::message::VideoMessage::default();
+    video.url = Some(upload.url);
+    video.direct_path = Some(upload.direct_path);
+    video.media_key = Some(upload.media_key.to_vec());
+    video.file_enc_sha256 = Some(upload.file_enc_sha256.to_vec());
+    video.file_sha256 = Some(upload.file_sha256.to_vec());
+    video.file_length = Some(upload.file_length);
+    video.media_key_timestamp = Some(upload.media_key_timestamp);
+    video.mimetype = Some(mimetype.to_string());
+    video.caption = caption;
+    video
+}
+
+fn build_carousel_message(
+    post: &ExtractedIgPost,
+    items: Vec<UploadedIgItem>,
+    post_url: &str,
+) -> wa::Message {
+    let total = items.len();
+    let footer_text = post.author.as_ref().map(|u| format!("@{u}"));
+    let cta_params = serde_json::json!({
+        "display_text": "Buka di Instagram",
+        "url": post_url,
+    })
+    .to_string();
+
+    let mut cards = Vec::with_capacity(total);
+    for (idx, item) in items.into_iter().enumerate() {
+        let slide_num = item.slide_number.unwrap_or(idx + 1);
+        let mut header = wa::message::interactive_message::Header::default();
+        header.has_media_attachment = Some(true);
+        header.media = Some(match item.kind {
+            IgMediaKind::Image => wa::message::interactive_message::header::Media::ImageMessage(
+                Box::new(build_image_proto(item.upload, item.mimetype, None)),
+            ),
+            IgMediaKind::Video => wa::message::interactive_message::header::Media::VideoMessage(
+                Box::new(build_video_proto(item.upload, item.mimetype, None)),
+            ),
+        });
+
+        let mut body = wa::message::interactive_message::Body::default();
+        body.text = Some(format!("Slide {slide_num}/{total}"));
+
+        let mut btn = wa::message::interactive_message::native_flow_message::NativeFlowButton::default();
+        btn.name = Some("cta_url".to_string());
+        btn.button_params_json = Some(cta_params.clone());
+
+        let mut native_flow = wa::message::interactive_message::NativeFlowMessage::default();
+        native_flow.buttons = vec![btn];
+        native_flow.message_version = Some(1);
+
+        let mut card = wa::message::InteractiveMessage::default();
+        card.header = MessageField::some(header);
+        card.body = MessageField::some(body);
+        if let Some(ft) = &footer_text {
+            let mut footer = wa::message::interactive_message::Footer::default();
+            footer.text = Some(ft.clone());
+            card.footer = MessageField::some(footer);
         }
-        IgMediaKind::Image => {
-            let mut img_msg = wa::message::ImageMessage::default();
-            img_msg.url = Some(item.upload.url);
-            img_msg.direct_path = Some(item.upload.direct_path);
-            img_msg.media_key = Some(item.upload.media_key.to_vec());
-            img_msg.file_enc_sha256 = Some(item.upload.file_enc_sha256.to_vec());
-            img_msg.file_sha256 = Some(item.upload.file_sha256.to_vec());
-            img_msg.file_length = Some(item.upload.file_length);
-            img_msg.media_key_timestamp = Some(item.upload.media_key_timestamp);
-            img_msg.mimetype = Some(item.mimetype.to_string());
-            img_msg.caption = caption;
-            message.image_message = MessageField::some(img_msg);
-        }
+        card.interactive_message = Some(
+            wa::message::interactive_message::InteractiveMessage::NativeFlowMessage(Box::new(native_flow)),
+        );
+
+        cards.push(card);
     }
-    message
+
+    let mut carousel = wa::message::interactive_message::CarouselMessage::default();
+    carousel.cards = cards;
+    carousel.message_version = Some(1);
+    carousel.carousel_card_type =
+        Some(wa::message::interactive_message::carousel_message::CarouselCardType::HSCROLL_CARDS);
+
+    let mut outer_body = wa::message::interactive_message::Body::default();
+    outer_body.text = Some(build_caption(post));
+
+    let mut outer = wa::message::InteractiveMessage::default();
+    outer.body = MessageField::some(outer_body);
+    outer.interactive_message = Some(
+        wa::message::interactive_message::InteractiveMessage::CarouselMessage(Box::new(carousel)),
+    );
+
+    let mut msg = wa::Message::default();
+    msg.interactive_message = MessageField::some(outer);
+    msg
 }
 
 impl Command for Instagram {
@@ -576,8 +595,6 @@ impl Command for Instagram {
                 }
             };
 
-            let img_index = extract_img_index(url);
-
             let _ = ctx.react("⏳").await;
             let _media_permit = bot
                 .media_permits
@@ -587,8 +604,8 @@ impl Command for Instagram {
                 .expect("media semaphore must remain open");
             let _media_heap = super::MediaHeapGuard;
 
-            let post = try_extract_from_web_html(url, shortcode, img_index)
-                .or_else(|| id_to_pk(shortcode).and_then(|pk| try_native_info_api(pk, img_index)))
+            let post = try_extract_from_web_html(url, shortcode)
+                .or_else(|| id_to_pk(shortcode).and_then(try_native_info_api))
                 .or_else(|| try_extract_from_og_meta(shortcode));
 
             let post = match post {
@@ -676,43 +693,29 @@ impl Command for Instagram {
 
             if uploaded_items.len() == 1 {
                 let item = uploaded_items.remove(0);
-                let caption = build_caption(&post, item.slide_number, false);
-                let msg = build_media_message(item, Some(caption));
+                let caption = Some(build_caption(&post));
+                let mut msg = wa::Message::default();
+                match item.kind {
+                    IgMediaKind::Video => {
+                        msg.video_message = MessageField::some(build_video_proto(
+                            item.upload,
+                            item.mimetype,
+                            caption,
+                        ));
+                    }
+                    IgMediaKind::Image => {
+                        msg.image_message = MessageField::some(build_image_proto(
+                            item.upload,
+                            item.mimetype,
+                            caption,
+                        ));
+                    }
+                }
                 ctx.send_message(msg).await?;
             } else {
-                let image_count = uploaded_items
-                    .iter()
-                    .filter(|i| i.kind == IgMediaKind::Image)
-                    .count() as u32;
-                let video_count = uploaded_items
-                    .iter()
-                    .filter(|i| i.kind == IgMediaKind::Video)
-                    .count() as u32;
-
-                let mut album = wa::message::AlbumMessage::default();
-                album.expected_image_count = Some(image_count);
-                album.expected_video_count = Some(video_count);
-
-                let mut album_msg = wa::Message::default();
-                album_msg.album_message = MessageField::some(album);
-
-                let parent_res = ctx.send_message(album_msg).await?;
-
-                let mut parent_key = wa::MessageKey::default();
-                parent_key.remote_jid = Some(ctx.info.source.chat.to_string());
-                parent_key.from_me = Some(true);
-                parent_key.id = Some(parent_res.message_id.to_string());
-
-                for (idx, item) in uploaded_items.into_iter().enumerate() {
-                    let caption = if idx == 0 {
-                        Some(build_caption(&post, item.slide_number, true))
-                    } else {
-                        None
-                    };
-                    let inner = build_media_message(item, caption);
-                    let child = wrap_as_album_child(inner, parent_key.clone());
-                    ctx.send_message(child).await?;
-                }
+                let canonical_url = format!("https://www.instagram.com/p/{shortcode}/");
+                let carousel_msg = build_carousel_message(&post, uploaded_items, &canonical_url);
+                ctx.send_message(carousel_msg).await?;
             }
 
             let _ = ctx.react("✅").await;
@@ -726,30 +729,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_shortcode_and_img_index() {
+    fn parses_shortcode() {
         let url = "https://www.instagram.com/p/DX_oaW5D1WR/?img_index=4&cnvx=MTJvdDhkaWhqdHV1Yw==";
         assert_eq!(extract_shortcode(url), Some("DX_oaW5D1WR"));
-        assert_eq!(extract_img_index(url), Some(4));
 
         let reel = "https://www.instagram.com/reel/C8abc123XYZ/?igsh=foo";
         assert_eq!(extract_shortcode(reel), Some("C8abc123XYZ"));
-        assert_eq!(extract_img_index(reel), None);
     }
 
     #[test]
-    fn extracts_carousel_slide_from_web_html() {
+    fn extracts_all_carousel_slides_from_web_html() {
         let html = r#"<html><body><script type="application/json" data-sjs>{"data":{"xig_polaris_media":{"code":"DX_oaW5D1WR","user":{"username":"rizz0xv"},"caption":{"text":"sunset"},"carousel_media":[{"image_versions2":{"candidates":[{"url":"https://cdn.example/1.webp"}]}},{"image_versions2":{"candidates":[{"url":"https://cdn.example/2.webp"}]}},{"image_versions2":{"candidates":[{"url":"https://cdn.example/3.webp"}]}},{"image_versions2":{"candidates":[{"url":"https://cdn.example/4.webp"}]}}]}}}</script></body></html>"#;
 
-        let slide4 = extract_media_from_html(html, "DX_oaW5D1WR", Some(4)).expect("slide 4");
-        assert_eq!(slide4.author.as_deref(), Some("rizz0xv"));
-        assert_eq!(slide4.caption.as_deref(), Some("sunset"));
-        assert_eq!(slide4.total_slides, 4);
-        assert_eq!(slide4.items.len(), 1);
-        assert_eq!(slide4.items[0].kind, IgMediaKind::Image);
-        assert_eq!(slide4.items[0].url, "https://cdn.example/4.webp");
-        assert_eq!(slide4.items[0].slide_number, Some(4));
-
-        let all = extract_media_from_html(html, "DX_oaW5D1WR", None).expect("all slides");
+        let all = extract_media_from_html(html, "DX_oaW5D1WR").expect("all slides");
+        assert_eq!(all.author.as_deref(), Some("rizz0xv"));
+        assert_eq!(all.caption.as_deref(), Some("sunset"));
+        assert_eq!(all.total_slides, 4);
         assert_eq!(all.items.len(), 4);
         assert_eq!(all.items[0].url, "https://cdn.example/1.webp");
         assert_eq!(all.items[3].url, "https://cdn.example/4.webp");
@@ -758,7 +753,7 @@ mod tests {
     #[test]
     fn extracts_reel_video_from_web_html() {
         let html = r#"<script type="application/json">{"media":{"code":"REEL123","user":{"username":"demo"},"video_versions":[{"url":"https://cdn.example/reel.mp4"}]}}</script>"#;
-        let post = extract_media_from_html(html, "REEL123", None).expect("reel");
+        let post = extract_media_from_html(html, "REEL123").expect("reel");
         assert_eq!(post.items.len(), 1);
         assert_eq!(post.items[0].kind, IgMediaKind::Video);
         assert_eq!(post.items[0].url, "https://cdn.example/reel.mp4");
