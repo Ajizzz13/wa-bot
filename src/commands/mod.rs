@@ -18,6 +18,7 @@ pub mod help;
 pub mod instagram;
 pub mod ping;
 pub mod sticker;
+pub mod swgc;
 pub mod tiktok;
 pub mod uptime;
 pub mod youtube;
@@ -441,6 +442,7 @@ impl CommandRegistry {
             Box::new(hd::Hd),
             Box::new(autoupdate::AutoUpdate),
             Box::new(group_access::GroupAccess),
+            Box::new(swgc::SwGc),
             Box::new(games::Family100),
             Box::new(games::CakLontong),
             Box::new(games::AsahOtak),

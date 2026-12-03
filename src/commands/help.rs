@@ -64,7 +64,7 @@ impl Command for Help {
             let visible_total = if is_user_owner {
                 bot.commands.len()
             } else {
-                bot.commands.len().saturating_sub(5)
+                bot.commands.len().saturating_sub(6)
             };
 
             let owner_block = if is_user_owner {
@@ -73,6 +73,7 @@ impl Command for Help {
                  • `/online <id>` — Cek status FF\n\
                  • `/online watch <id> <interval>` — Jadwal cek FF\n\
                  • `/online watch list` / `stop` — Kelola jadwal\n\
+                 • `/swgc [id_grup] <teks>` — Upload SW Grup\n\
                  • `/gc mode all|whitelist|blacklist` — Mode akses grup\n\
                  • `/gc allow|block [id]` — Atur daftar grup\n\
                  • `/gc list [allow|block]` — Daftar grup bot\n\
