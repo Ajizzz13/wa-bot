@@ -474,7 +474,7 @@ impl GameManager {
             tokio::time::sleep(Duration::from_secs(timeout_secs)).await;
             let expired = {
                 let mut map = mgr.sessions.write().unwrap();
-                match map.get(&chat).map(|e| &e.game) {
+                match map.get(&chat) {
                     Some(entry) if entry.id == id => map.remove(&chat).map(|e| e.game),
                     _ => None,
                 }
