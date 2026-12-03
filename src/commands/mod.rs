@@ -11,6 +11,8 @@ use whatsapp_rust::prelude::MessageExt;
 pub mod autoupdate;
 pub mod brat;
 pub mod facebook;
+pub mod games;
+pub mod group_access;
 pub mod hd;
 pub mod help;
 pub mod instagram;
