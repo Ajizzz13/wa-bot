@@ -63,7 +63,7 @@ pub fn webhook_bind_addr() -> String {
         .and_then(|p| p.trim().parse::<u16>().ok())
         .filter(|&p| p > 0)
         .unwrap_or(DEFAULT_WEBHOOK_PORT);
-    format!("127.0.0.1:{port}")
+    format!("0.0.0.0:{port}")
 }
 
 pub fn webhook_port() -> u16 {
@@ -826,6 +826,76 @@ async fn provision_opentunnel_url(port: u16) -> Result<String, String> {
     }
 }
 
+fn parse_public_ipv4(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let ip: std::net::Ipv4Addr = trimmed.parse().ok()?;
+    if ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+    {
+        return None;
+    }
+    Some(ip.to_string())
+}
+
+fn detect_public_ipv4(agent: &ureq::Agent) -> Result<String, String> {
+    if let Ok(env_ip) = std::env::var("UPDATE_PUBLIC_IP") {
+        if let Some(ip) = parse_public_ipv4(&env_ip) {
+            return Ok(ip);
+        }
+    }
+
+    let endpoints = [
+        "https://api4.ipify.org",
+        "https://ipv4.icanhazip.com",
+        "https://checkip.amazonaws.com",
+        "https://ifconfig.me/ip",
+    ];
+
+    for url in endpoints {
+        let Ok(mut resp) = agent
+            .get(url)
+            .header("User-Agent", USER_AGENT)
+            .config()
+            .timeout_global(Some(Duration::from_secs(5)))
+            .build()
+            .call()
+        else {
+            continue;
+        };
+
+        let Ok(body) = resp
+            .body_mut()
+            .with_config()
+            .limit(256)
+            .read_to_string()
+        else {
+            continue;
+        };
+
+        if let Some(ip) = parse_public_ipv4(&body) {
+            return Ok(ip);
+        }
+    }
+
+    Err("gagal mendeteksi IPv4 publik VPS".to_string())
+}
+
+async fn provision_default_webhook_url(agent: ureq::Agent, port: u16) -> Result<String, String> {
+    let ip_res = tokio::task::spawn_blocking(move || detect_public_ipv4(&agent))
+        .await
+        .map_err(|e| format!("task deteksi IP gagal: {e}"))?;
+
+    if let Ok(ip) = ip_res {
+        return Ok(format!("http://{ip}:{port}"));
+    }
+
+    provision_opentunnel_url(port).await
+}
+
 async fn sync_github_secrets(url: Option<&str>, secret: &str) -> Result<(), String> {
     let mut pairs: Vec<(&str, String)> = vec![("UPDATE_WEBHOOK_SECRET", secret.to_string())];
     if let Some(u) = url {
@@ -910,7 +980,8 @@ impl Command for AutoUpdate {
                     }
 
                     let _ = ctx.react("⏳").await;
-                    match provision_opentunnel_url(port).await {
+                    let http_clone = bot.http.clone();
+                    match provision_default_webhook_url(http_clone, port).await {
                         Ok(url) => {
                             bot.set_webhook_url(Some(url.clone()));
                             let sync_note = match sync_github_secrets(Some(&url), &secret).await {
@@ -932,8 +1003,8 @@ impl Command for AutoUpdate {
                             ctx.reply_quoting(format!(
                                 "*AUTO UPDATE AKTIF*\n\
                                  ────────────────\n\
-                                 Listener : `127.0.0.1:{port}`\n\
-                                 Auto OpenTunnel : Gagal - {e}\n\
+                                 Listener : `0.0.0.0:{port}`\n\
+                                 Auto Webhook : Gagal - {e}\n\
                                  Cadangan : Polling ETag tiap 10 menit\n\n\
                                  _Coba ulang dengan `/update webhook auto` atau isi manual `/update webhook <url>`._"
                             ))
@@ -977,12 +1048,13 @@ impl Command for AutoUpdate {
                         let text = format!(
                             "*WEBHOOK AUTO UPDATE*\n\
                              ────────────────\n\
-                             Listener : `127.0.0.1:{port}`\n\
-                             URL Tunnel : `{current_url}`\n\
+                             Listener : `0.0.0.0:{port}`\n\
+                             URL Webhook : `{current_url}`\n\
                              Secret : `{secret}`\n\n\
                              *Perintah:*\n\
-                             • `/update webhook auto` — Generate domain OpenTunnel otomatis\n\
-                             • `/update webhook <url>` — Set domain tunnel manual\n\
+                             • `/update webhook auto` — Auto-deteksi IPv4 publik VPS\n\
+                             • `/update webhook opentunnel` — Generate domain OpenTunnel\n\
+                             • `/update webhook <url>` — Set URL webhook manual\n\
                              • `/update webhook off` — Hapus URL webhook"
                         );
                         ctx.reply_quoting(text).await?;
@@ -996,11 +1068,7 @@ impl Command for AutoUpdate {
                         return Ok(());
                     }
 
-                    if lower_rest == "auto"
-                        || lower_rest == "generate"
-                        || lower_rest == "gen"
-                        || lower_rest == "opentunnel"
-                    {
+                    if lower_rest == "opentunnel" || lower_rest == "tunnel" {
                         let _ = ctx.react("⏳").await;
                         match provision_opentunnel_url(port).await {
                             Ok(url) => {
@@ -1027,6 +1095,45 @@ impl Command for AutoUpdate {
                             Err(e) => {
                                 let _ = ctx.react("❌").await;
                                 ctx.reply_quoting(format!("Gagal auto-generate OpenTunnel: {e}"))
+                                    .await?;
+                            }
+                        }
+                        return Ok(());
+                    }
+
+                    if lower_rest == "auto"
+                        || lower_rest == "generate"
+                        || lower_rest == "gen"
+                        || lower_rest == "ip"
+                        || lower_rest == "vps"
+                    {
+                        let _ = ctx.react("⏳").await;
+                        let http_clone = bot.http.clone();
+                        match provision_default_webhook_url(http_clone, port).await {
+                            Ok(url) => {
+                                bot.set_webhook_url(Some(url.clone()));
+                                let sync_msg = match sync_github_secrets(Some(&url), &secret).await {
+                                    Ok(()) => "GitHub Secrets `UPDATE_WEBHOOK_URL` & `UPDATE_WEBHOOK_SECRET` otomatis tersinkron.".to_string(),
+                                    Err(e) => format!(
+                                        "Tersimpan lokal, tapi sinkron `gh` gagal: {e}\n\n\
+                                         Set manual di GitHub Secrets:\n\
+                                         • `UPDATE_WEBHOOK_URL` = `{url}`\n\
+                                         • `UPDATE_WEBHOOK_SECRET` = `{secret}`"
+                                    ),
+                                };
+                                let _ = ctx.react("✅").await;
+                                ctx.reply_quoting(format!(
+                                    "*WEBHOOK VPS AKTIF*\n\
+                                     ────────────────\n\
+                                     Listener : `0.0.0.0:{port}`\n\
+                                     URL : `{url}`\n\
+                                     {sync_msg}"
+                                ))
+                                .await?;
+                            }
+                            Err(e) => {
+                                let _ = ctx.react("❌").await;
+                                ctx.reply_quoting(format!("Gagal auto-deteksi URL webhook: {e}"))
                                     .await?;
                             }
                         }
@@ -1146,10 +1253,11 @@ impl Command for AutoUpdate {
                          Status : {status}\n\
                          Versi : `{}`\n\
                          Webhook : `{url_str}`\n\n\
-                         • `/autoupdate on` — Aktifkan + auto OpenTunnel\n\
+                         • `/autoupdate on` — Aktifkan + auto IPv4 VPS\n\
                          • `/autoupdate off` — Matikan auto-update\n\
-                         • `/update webhook auto` — Generate domain OpenTunnel\n\
-                         • `/update webhook <url>` — Set URL tunnel manual\n\
+                         • `/update webhook auto` — Auto-deteksi IPv4 VPS\n\
+                         • `/update webhook opentunnel` — Pakai OpenTunnel\n\
+                         • `/update webhook <url>` — Set URL manual\n\
                          • `/update rotate` — Ganti secret webhook\n\
                          • `/update now` — Cek & update sekarang\n\
                          • `/update force` — Paksa pasang ulang latest",
@@ -1195,6 +1303,15 @@ mod tests {
         assert!(constant_time_eq(b"secret123", b"secret123"));
         assert!(!constant_time_eq(b"secret123", b"secret124"));
         assert!(!constant_time_eq(b"secret123", b"secret12"));
+    }
+
+    #[test]
+    fn validates_public_ipv4() {
+        assert_eq!(parse_public_ipv4(" 194.233.81.167\n").as_deref(), Some("194.233.81.167"));
+        assert!(parse_public_ipv4("127.0.0.1").is_none());
+        assert!(parse_public_ipv4("10.0.0.5").is_none());
+        assert!(parse_public_ipv4("192.168.1.10").is_none());
+        assert!(parse_public_ipv4("not-an-ip").is_none());
     }
 
     #[test]
