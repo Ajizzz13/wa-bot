@@ -34,7 +34,7 @@ impl Command for Help {
     }
 
     fn description(&self) -> &'static str {
-        "Menampilkan dashboard panduan dan daftar menu bot"
+        "Tampilkan daftar menu bot"
     }
 
     fn execute<'a>(
@@ -61,64 +61,50 @@ impl Command for Help {
             let uptime = format_uptime(bot.start_time.elapsed().as_secs());
             let is_user_owner = super::is_owner(ctx, bot).await;
             let role_label = if is_user_owner { "Owner" } else { "User" };
-            // Menu owner (termasuk /online) hanya ditampilkan untuk owner.
             let visible_total = if is_user_owner {
                 bot.commands.len()
             } else {
                 bot.commands.len().saturating_sub(3)
             };
+
             let owner_block = if is_user_owner {
-                "───[ 👑 *OWNER* ]───\n\
-                 • */online* `<id>`\n\
-                   Cek status online FF manual\n\
-                 • */online watch* `<id> <interval>`\n\
-                   Jadwal rutin, notif ke DM owner\n\
-                 • */online watch list* / *stop*\n\
-                   Kelola jadwal online\n\
-                 • */private* `[on/off]`\n\
-                   Kunci akses grup / privat\n\
-                 • */owner* `[add/del/list]`\n\
-                   Kelola nomor akses owner\n\n"
+                "\n*OWNER*\n\
+                 ────────────────\n\
+                 • `/online <id>` — Cek status FF\n\
+                 • `/online watch <id> <interval>` — Jadwal cek FF\n\
+                 • `/online watch list` / `stop` — Kelola jadwal\n\
+                 • `/private on|off` — Atur akses grup\n\
+                 • `/owner add|del|list` — Kelola owner\n"
             } else {
                 ""
             };
+
             let menu = format!(
-                "╭─[ *Z-BOT ASSISTANT* ]─╮\n\
-                 │ 👤 *User:* @{display_phone}\n\
-                 │ 👑 *Role:* {role_label}\n\
-                 │ ⏱️ *Uptime:* {uptime}\n\
-                 │ ⚡ *Engine:* Rust 1.94\n\
-                 │ 📦 *Total:* {visible_total} Fitur\n\
-                 ╰───────────────────────╯\n\n\
-                 ───[ *📥 DOWNLOADER* ]───\n\
-                 • */yt* `<link>`\n\
-                   Unduh video YouTube (MP4)\n\
-                 • */ytmp3* `<link>`\n\
-                   Unduh audio YouTube (MP4/MP3)\n\
-                 • */tt* `<link>`\n\
-                   Unduh TikTok tanpa watermark\n\
-                 • */ig* `<link>`\n\
-                   Unduh Instagram Reel / Post\n\
-                 • */fb* `<link>`\n\
-                   Unduh video publik Facebook\n\n\
-                 ───[ *🎨 CREATIVE* ]───\n\
-                 • */s* `[teks | teks]` `[--mute]`\n\
-                   Foto/video ke stiker; video bersuara otomatis jadi sound sticker\n\
-                 • */brat* `<teks>`\n\
-                   Buat stiker teks gaya Brat\n\
-                 • */rvo*\n\
-                   Buka foto/video 1x lihat\n\n\
-                 ───[ *⚙️ SYSTEM* ]───\n\
-                 • */ping*\n\
-                   Cek kecepatan respon & RAM\n\
-                 • */uptime*\n\
-                   Lihat waktu aktif server\n\
-                 • */menu* / */help*\n\
-                   Tampilkan panduan ini\n\n\
+                "*Z-BOT MENU*\n\
+                 ────────────────\n\
+                 User : @{display_phone}\n\
+                 Role : {role_label}\n\
+                 Uptime : {uptime}\n\
+                 Fitur : {visible_total}\n\n\
+                 *DOWNLOADER*\n\
+                 ────────────────\n\
+                 • `/yt <link>` — Video YouTube\n\
+                 • `/ytmp3 <link>` — Audio YouTube\n\
+                 • `/tt <link>` — Video TikTok\n\
+                 • `/ig <link>` — Foto/video Instagram\n\
+                 • `/fb <link>` — Video Facebook\n\n\
+                 *CREATIVE*\n\
+                 ────────────────\n\
+                 • `/s [atas | bawah]` — Buat stiker\n\
+                 • `/brat <teks>` — Stiker teks Brat\n\
+                 • `/rvo` — Buka media 1x lihat\n\n\
+                 *SYSTEM*\n\
+                 ────────────────\n\
+                 • `/ping` — Cek status & RAM\n\
+                 • `/uptime` — Info waktu aktif\n\
+                 • `/help` — Tampilkan menu\n\
                  {owner_block}\n\
-                 ───[ 💡 *TIPS* ]───\n\
-                 • Reply media dengan command\n\
-                 • Meme: */s teks atas | bawah*"
+                 _Tips: Reply media dengan command, atau `/s atas | bawah` untuk meme._"
             );
 
             ctx.reply_quoting(menu).await?;

@@ -5,6 +5,8 @@ use serde_json::Value;
 use whatsapp_rust::bot::MessageContext;
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::wacore::download::MediaType;
+use whatsapp_rust::wacore::proto_helpers::wrap_as_album_child;
+use whatsapp_rust::upload::UploadResponse;
 
 use super::{BotContext, BoxFut, Command, CommandResult};
 
@@ -17,7 +19,7 @@ const MAX_VIDEO_BYTES: u64 = 60 * 1024 * 1024; // 60 MB batas WhatsApp
 const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024; // 20 MB batas gambar
 const MAX_CAROUSEL_ITEMS: usize = 10;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IgMediaKind {
     Video,
     Image,
@@ -27,7 +29,6 @@ enum IgMediaKind {
 struct IgMediaItem {
     kind: IgMediaKind,
     url: String,
-    /// Nomor slide 1-based jika berasal dari carousel
     slide_number: Option<usize>,
 }
 
@@ -37,6 +38,13 @@ struct ExtractedIgPost {
     caption: Option<String>,
     items: Vec<IgMediaItem>,
     total_slides: usize,
+}
+
+struct UploadedIgItem {
+    kind: IgMediaKind,
+    mimetype: &'static str,
+    slide_number: Option<usize>,
+    upload: UploadResponse,
 }
 
 fn extract_shortcode(url: &str) -> Option<&str> {
@@ -93,7 +101,6 @@ fn html_unescape_url(raw: &str) -> String {
 }
 
 fn extract_single_item(obj: &Value, slide_number: Option<usize>) -> Option<IgMediaItem> {
-    // 1. Format Polaris / REST: video_versions
     if let Some(versions) = obj.get("video_versions").and_then(|v| v.as_array()) {
         if let Some(url) = versions
             .first()
@@ -109,7 +116,6 @@ fn extract_single_item(obj: &Value, slide_number: Option<usize>) -> Option<IgMed
         }
     }
 
-    // 2. Format GraphQL legacy: video_url
     if let Some(url) = obj
         .get("video_url")
         .and_then(|u| u.as_str())
@@ -122,7 +128,6 @@ fn extract_single_item(obj: &Value, slide_number: Option<usize>) -> Option<IgMed
         });
     }
 
-    // 3. Format Polaris / REST: image_versions2.candidates
     if let Some(candidates) = obj
         .get("image_versions2")
         .and_then(|iv| iv.get("candidates"))
@@ -142,7 +147,6 @@ fn extract_single_item(obj: &Value, slide_number: Option<usize>) -> Option<IgMed
         }
     }
 
-    // 4. Format GraphQL legacy: display_url
     if let Some(url) = obj
         .get("display_url")
         .and_then(|u| u.as_str())
@@ -182,7 +186,6 @@ fn parse_media_object(obj: &Value, img_index: Option<usize>) -> Option<Extracted
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    // Carousel (format Polaris/REST: carousel_media)
     if let Some(carousel) = obj.get("carousel_media").and_then(|v| v.as_array()) {
         if !carousel.is_empty() {
             let total = carousel.len();
@@ -213,7 +216,6 @@ fn parse_media_object(obj: &Value, img_index: Option<usize>) -> Option<Extracted
         }
     }
 
-    // Carousel (format GraphQL legacy: edge_sidecar_to_children.edges)
     if let Some(edges) = obj
         .get("edge_sidecar_to_children")
         .and_then(|s| s.get("edges"))
@@ -250,7 +252,6 @@ fn parse_media_object(obj: &Value, img_index: Option<usize>) -> Option<Extracted
         }
     }
 
-    // Single video / photo
     let single = extract_single_item(obj, None)?;
     Some(ExtractedIgPost {
         author,
@@ -299,7 +300,6 @@ fn find_media_in_json<'a>(val: &'a Value, shortcode: &str) -> Option<&'a Value> 
     }
 }
 
-/// Ekstrak data media langsung dari blok `<script type="application/json">` di HTML halaman publik Instagram.
 fn extract_media_from_html(
     html: &str,
     shortcode: &str,
@@ -320,7 +320,6 @@ fn extract_media_from_html(
         let json_str = &body_start[..close_pos];
         cursor = &body_start[close_pos + "</script>".len()..];
 
-        // Lewati script yang tidak mengandung shortcode & kunci media agar cepat dan hemat RAM
         if !json_str.contains(shortcode) {
             continue;
         }
@@ -466,18 +465,14 @@ fn try_extract_from_og_meta(shortcode: &str) -> Option<ExtractedIgPost> {
 }
 
 /// Pastikan byte gambar berformat JPEG/PNG agar kompatibel dengan ImageMessage WhatsApp.
-/// Instagram sering menyajikan gambar dalam format WebP.
 fn normalize_image_for_whatsapp(bytes: Vec<u8>) -> (Vec<u8>, &'static str) {
-    // Sudah JPEG (FF D8 FF)
     if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
         return (bytes, "image/jpeg");
     }
-    // Sudah PNG (89 50 4E 47)
     if bytes.len() >= 4 && &bytes[..4] == b"\x89PNG" {
         return (bytes, "image/png");
     }
 
-    // Konversi WebP / format lain ke JPEG
     if let Ok(img) = image::load_from_memory(&bytes) {
         let rgb = img.to_rgb8();
         let mut out = Vec::new();
@@ -493,32 +488,58 @@ fn normalize_image_for_whatsapp(bytes: Vec<u8>) -> (Vec<u8>, &'static str) {
     (bytes, "image/jpeg")
 }
 
-fn build_caption(post: &ExtractedIgPost, item: &IgMediaItem, include_full_caption: bool) -> String {
-    let icon = match item.kind {
-        IgMediaKind::Video => "🎬",
-        IgMediaKind::Image => "🖼️",
-    };
-
+fn build_caption(post: &ExtractedIgPost, slide_number: Option<usize>, is_album: bool) -> String {
     let mut header = match &post.author {
-        Some(user) => format!("{icon} *Instagram* (@{user})"),
-        None => format!("{icon} *Instagram*"),
+        Some(user) => format!("*Instagram* • @{user}"),
+        None => "*Instagram*".to_string(),
     };
 
-    if post.total_slides > 1 {
-        if let Some(slide) = item.slide_number {
-            header.push_str(&format!(" • Slide {slide}/{}", post.total_slides));
+    if !is_album && post.total_slides > 1 {
+        if let Some(slide) = slide_number {
+            header.push_str(&format!(" • {slide}/{}", post.total_slides));
         }
     }
 
-    if include_full_caption {
-        if let Some(cap) = &post.caption {
-            let trimmed: String = cap.chars().take(300).collect();
-            let suffix = if cap.chars().count() > 300 { "…" } else { "" };
-            header.push_str(&format!("\n\n{trimmed}{suffix}"));
-        }
+    if let Some(cap) = &post.caption {
+        let trimmed: String = cap.chars().take(300).collect();
+        let suffix = if cap.chars().count() > 300 { "…" } else { "" };
+        header.push_str(&format!("\n\n{trimmed}{suffix}"));
     }
 
     header
+}
+
+fn build_media_message(item: UploadedIgItem, caption: Option<String>) -> wa::Message {
+    let mut message = wa::Message::default();
+    match item.kind {
+        IgMediaKind::Video => {
+            let mut video = wa::message::VideoMessage::default();
+            video.url = Some(item.upload.url);
+            video.direct_path = Some(item.upload.direct_path);
+            video.media_key = Some(item.upload.media_key.to_vec());
+            video.file_enc_sha256 = Some(item.upload.file_enc_sha256.to_vec());
+            video.file_sha256 = Some(item.upload.file_sha256.to_vec());
+            video.file_length = Some(item.upload.file_length);
+            video.media_key_timestamp = Some(item.upload.media_key_timestamp);
+            video.mimetype = Some(item.mimetype.to_string());
+            video.caption = caption;
+            message.video_message = MessageField::some(video);
+        }
+        IgMediaKind::Image => {
+            let mut img_msg = wa::message::ImageMessage::default();
+            img_msg.url = Some(item.upload.url);
+            img_msg.direct_path = Some(item.upload.direct_path);
+            img_msg.media_key = Some(item.upload.media_key.to_vec());
+            img_msg.file_enc_sha256 = Some(item.upload.file_enc_sha256.to_vec());
+            img_msg.file_sha256 = Some(item.upload.file_sha256.to_vec());
+            img_msg.file_length = Some(item.upload.file_length);
+            img_msg.media_key_timestamp = Some(item.upload.media_key_timestamp);
+            img_msg.mimetype = Some(item.mimetype.to_string());
+            img_msg.caption = caption;
+            message.image_message = MessageField::some(img_msg);
+        }
+    }
+    message
 }
 
 impl Command for Instagram {
@@ -531,7 +552,7 @@ impl Command for Instagram {
     }
 
     fn description(&self) -> &'static str {
-        "Download foto/video/reel Instagram: /ig <link>"
+        "Download foto/video Instagram"
     }
 
     fn execute<'a>(
@@ -543,14 +564,14 @@ impl Command for Instagram {
         Box::pin(async move {
             let url = args.trim();
             if !url.starts_with("http") {
-                ctx.reply_quoting("❌ Masukkan URL Instagram yang valid.\nContoh: `/ig https://www.instagram.com/reel/...` atau `/ig https://www.instagram.com/p/...`").await?;
+                ctx.reply_quoting("Masukkan URL Instagram yang valid.\nContoh: `/ig https://www.instagram.com/p/...`").await?;
                 return Ok(());
             }
 
             let shortcode = match extract_shortcode(url) {
                 Some(code) => code,
                 None => {
-                    ctx.reply_quoting("❌ Format link Instagram tidak dikenali. Gunakan link post/reel.").await?;
+                    ctx.reply_quoting("Format link Instagram tidak dikenali. Gunakan link post atau reel.").await?;
                     return Ok(());
                 }
             };
@@ -573,16 +594,16 @@ impl Command for Instagram {
             let post = match post {
                 Some(p) if !p.items.is_empty() => p,
                 _ => {
-                    ctx.reply_quoting("❌ Gagal mengekstrak media Instagram. Pastikan post/reel bersifat publik dan link dapat diakses.").await?;
+                    ctx.reply_quoting("Gagal mengekstrak media Instagram. Pastikan post bersifat publik.").await?;
                     return Ok(());
                 }
             };
             crate::media_memory_checkpoint("ig extracted");
 
             let agent: ureq::Agent = ureq::config::Config::builder().build().into();
-            let mut sent_count = 0usize;
+            let mut uploaded_items: Vec<UploadedIgItem> = Vec::with_capacity(post.items.len());
 
-            for (idx, item) in post.items.iter().enumerate() {
+            for item in &post.items {
                 let mut stream_resp = match agent
                     .get(&item.url)
                     .header("User-Agent", USER_AGENT)
@@ -591,8 +612,8 @@ impl Command for Instagram {
                 {
                     Ok(r) => r,
                     Err(e) => {
-                        if sent_count == 0 {
-                            ctx.reply_quoting(format!("❌ Gagal mengunduh media Instagram: {e}")).await?;
+                        if uploaded_items.is_empty() {
+                            ctx.reply_quoting(format!("Gagal mengunduh media Instagram: {e}")).await?;
                             return Ok(());
                         }
                         break;
@@ -607,70 +628,91 @@ impl Command for Instagram {
                 let raw_bytes = match stream_resp.body_mut().with_config().limit(limit).read_to_vec() {
                     Ok(b) if !b.is_empty() => b,
                     Ok(_) => {
-                        if sent_count == 0 {
-                            ctx.reply_quoting("❌ Stream media Instagram kosong.").await?;
+                        if uploaded_items.is_empty() {
+                            ctx.reply_quoting("Stream media Instagram kosong.").await?;
                             return Ok(());
                         }
                         break;
                     }
                     Err(e) => {
-                        if sent_count == 0 {
-                            ctx.reply_quoting(format!("❌ Gagal membaca media Instagram: {e}")).await?;
+                        if uploaded_items.is_empty() {
+                            ctx.reply_quoting(format!("Gagal membaca media Instagram: {e}")).await?;
                             return Ok(());
                         }
                         break;
                     }
                 };
 
-                let caption = build_caption(&post, item, idx == 0);
-
-                match item.kind {
+                let (upload, mimetype) = match item.kind {
                     IgMediaKind::Video => {
-                        let upload = ctx
+                        let up = ctx
                             .client
                             .upload(raw_bytes, MediaType::Video, Default::default())
                             .await?;
-
-                        let mut video = wa::message::VideoMessage::default();
-                        video.url = Some(upload.url);
-                        video.direct_path = Some(upload.direct_path);
-                        video.media_key = Some(upload.media_key.to_vec());
-                        video.file_enc_sha256 = Some(upload.file_enc_sha256.to_vec());
-                        video.file_sha256 = Some(upload.file_sha256.to_vec());
-                        video.file_length = Some(upload.file_length);
-                        video.media_key_timestamp = Some(upload.media_key_timestamp);
-                        video.mimetype = Some("video/mp4".to_string());
-                        video.caption = Some(caption);
-
-                        let mut message = wa::Message::default();
-                        message.video_message = MessageField::some(video);
-                        ctx.send_message(message).await?;
+                        (up, "video/mp4")
                     }
                     IgMediaKind::Image => {
-                        let (img_bytes, mimetype) = normalize_image_for_whatsapp(raw_bytes);
-                        let upload = ctx
+                        let (img_bytes, mime) = normalize_image_for_whatsapp(raw_bytes);
+                        let up = ctx
                             .client
                             .upload(img_bytes, MediaType::Image, Default::default())
                             .await?;
-
-                        let mut img_msg = wa::message::ImageMessage::default();
-                        img_msg.url = Some(upload.url);
-                        img_msg.direct_path = Some(upload.direct_path);
-                        img_msg.media_key = Some(upload.media_key.to_vec());
-                        img_msg.file_enc_sha256 = Some(upload.file_enc_sha256.to_vec());
-                        img_msg.file_sha256 = Some(upload.file_sha256.to_vec());
-                        img_msg.file_length = Some(upload.file_length);
-                        img_msg.media_key_timestamp = Some(upload.media_key_timestamp);
-                        img_msg.mimetype = Some(mimetype.to_string());
-                        img_msg.caption = Some(caption);
-
-                        let mut message = wa::Message::default();
-                        message.image_message = MessageField::some(img_msg);
-                        ctx.send_message(message).await?;
+                        (up, mime)
                     }
-                }
+                };
 
-                sent_count += 1;
+                uploaded_items.push(UploadedIgItem {
+                    kind: item.kind,
+                    mimetype,
+                    slide_number: item.slide_number,
+                    upload,
+                });
+            }
+
+            if uploaded_items.is_empty() {
+                ctx.reply_quoting("Gagal mengunduh media Instagram.").await?;
+                return Ok(());
+            }
+
+            if uploaded_items.len() == 1 {
+                let item = uploaded_items.remove(0);
+                let caption = build_caption(&post, item.slide_number, false);
+                let msg = build_media_message(item, Some(caption));
+                ctx.send_message(msg).await?;
+            } else {
+                let image_count = uploaded_items
+                    .iter()
+                    .filter(|i| i.kind == IgMediaKind::Image)
+                    .count() as u32;
+                let video_count = uploaded_items
+                    .iter()
+                    .filter(|i| i.kind == IgMediaKind::Video)
+                    .count() as u32;
+
+                let mut album = wa::message::AlbumMessage::default();
+                album.expected_image_count = Some(image_count);
+                album.expected_video_count = Some(video_count);
+
+                let mut album_msg = wa::Message::default();
+                album_msg.album_message = MessageField::some(album);
+
+                let parent_res = ctx.send_message(album_msg).await?;
+
+                let mut parent_key = wa::MessageKey::default();
+                parent_key.remote_jid = Some(ctx.info.source.chat.to_string());
+                parent_key.from_me = Some(true);
+                parent_key.id = Some(parent_res.message_id);
+
+                for (idx, item) in uploaded_items.into_iter().enumerate() {
+                    let caption = if idx == 0 {
+                        Some(build_caption(&post, item.slide_number, true))
+                    } else {
+                        None
+                    };
+                    let inner = build_media_message(item, caption);
+                    let child = wrap_as_album_child(inner, parent_key.clone());
+                    ctx.send_message(child).await?;
+                }
             }
 
             let _ = ctx.react("✅").await;

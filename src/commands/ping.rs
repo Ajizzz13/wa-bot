@@ -6,9 +6,8 @@ use super::{BotContext, BoxFut, Command, CommandResult};
 
 pub struct Ping;
 
-fn get_memory_stats() -> (String, String) {
+fn get_rss_mb() -> String {
     let mut rss_mb = 0.0;
-    let mut heap_mb = 0.0;
 
     if let Ok(content) = std::fs::read_to_string("/proc/self/status") {
         for line in content.lines() {
@@ -16,15 +15,12 @@ fn get_memory_stats() -> (String, String) {
                 if let Some(v) = line.split_whitespace().nth(1).and_then(|v| v.parse::<f64>().ok()) {
                     rss_mb = v / 1024.0;
                 }
-            } else if line.starts_with("RssAnon:") {
-                if let Some(v) = line.split_whitespace().nth(1).and_then(|v| v.parse::<f64>().ok()) {
-                    heap_mb = v / 1024.0;
-                }
+                break;
             }
         }
     }
 
-    (format!("{rss_mb:.1} MB"), format!("{heap_mb:.1} MB"))
+    format!("{rss_mb:.1} MB")
 }
 
 fn format_duration(secs: u64) -> String {
@@ -57,7 +53,7 @@ impl Command for Ping {
     }
 
     fn description(&self) -> &'static str {
-        "Cek responsivitas bot dan status server"
+        "Cek respons dan status bot"
     }
 
     fn execute<'a>(
@@ -69,19 +65,17 @@ impl Command for Ping {
         Box::pin(async move {
             let start = Instant::now();
 
-            let (rss, heap) = get_memory_stats();
+            let rss = get_rss_mb();
             let uptime = format_duration(bot.start_time.elapsed().as_secs());
             let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
 
             let text = format!(
-                "┌───『 ⚡ *SPEEDTEST & STATUS* 』───\n\
-                 │ ⏱️ *Response:* {elapsed_ms:.2} ms\n\
-                 │ 💾 *Memory:* {rss} (Heap {heap})\n\
-                 │ ⏳ *Uptime:* {uptime}\n\
-                 │ ⚙️ *Core:* Rust 1.94 (Tokio Async)\n\
-                 │ 🌐 *Node:* Singapore VPS (melbi1)\n\
-                 │ 🟢 *Status:* 100% Operational\n\
-                 └───────────────────────────────"
+                "*STATUS BOT*\n\
+                 ────────────────\n\
+                 Respon : {elapsed_ms:.2} ms\n\
+                 RAM : {rss}\n\
+                 Uptime : {uptime}\n\
+                 Status : Aktif"
             );
 
             ctx.reply_quoting(text).await?;

@@ -50,26 +50,34 @@ fn get_memory_info() -> Option<String> {
 
     match (total_kb, avail_kb) {
         (Some(total), Some(avail)) => {
-            let used = total.saturating_sub(avail);
-            let used_mb = used / 1024;
+            let used_mb = total.saturating_sub(avail) / 1024;
             let total_mb = total / 1024;
-            let pct = (used as f64 / total as f64) * 100.0;
-            Some(format!("{used_mb} MB / {total_mb} MB ({pct:.1}%)"))
+            Some(format!("{used_mb} / {total_mb} MB"))
         }
         _ => None,
     }
 }
 
-fn get_bot_memory() -> String {
-    crate::bot_memory_stat()
+fn get_bot_rss() -> String {
+    if let Ok(content) = fs::read_to_string("/proc/self/status") {
+        for line in content.lines() {
+            if line.starts_with("VmRSS:") {
+                if let Some(v) = line.split_whitespace().nth(1).and_then(|v| v.parse::<f64>().ok()) {
+                    return format!("{:.1} MB", v / 1024.0);
+                }
+            }
+        }
+    }
+    "N/A".to_string()
 }
+
 impl Command for Uptime {
     fn name(&self) -> &'static str {
         "uptime"
     }
 
     fn description(&self) -> &'static str {
-        "Status durasi aktif bot dan resource server Colab"
+        "Lihat durasi aktif bot dan server"
     }
 
     fn execute<'a>(
@@ -80,17 +88,17 @@ impl Command for Uptime {
     ) -> BoxFut<'a, CommandResult> {
         Box::pin(async move {
             let bot_up = format_duration(bot.start_time.elapsed());
-            let bot_mem = get_bot_memory();
+            let bot_mem = get_bot_rss();
             let sys_up = get_system_uptime().unwrap_or_else(|| "N/A".to_string());
             let mem = get_memory_info().unwrap_or_else(|| "N/A".to_string());
 
             let text = format!(
-                "⏱️ *Status Uptime & Sistem*\n\n\
-                 • *Bot Uptime:* {bot_up}\n\
-                 • *Bot RAM:* {bot_mem}\n\
-                 • *Server Uptime:* {sys_up}\n\
-                 • *Server RAM:* {mem}\n\
-                 • *Platform:* Google Colab (Linux x86_64)"
+                "*UPTIME*\n\
+                 ────────────────\n\
+                 Bot : {bot_up}\n\
+                 RAM Bot : {bot_mem}\n\
+                 Server : {sys_up}\n\
+                 RAM Server : {mem}"
             );
 
             ctx.reply_quoting(text).await?;

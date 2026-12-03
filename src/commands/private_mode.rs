@@ -14,7 +14,7 @@ impl Command for PrivateMode {
     }
 
     fn description(&self) -> &'static str {
-        "Atur mode akses bot (hanya chat pribadi atau publik)"
+        "Atur akses bot di grup atau chat pribadi"
     }
 
     fn execute<'a>(
@@ -25,7 +25,7 @@ impl Command for PrivateMode {
     ) -> BoxFut<'a, CommandResult> {
         Box::pin(async move {
             if !is_owner(ctx, bot).await {
-                ctx.reply_quoting("❌ Perintah ini khusus untuk *Owner* bot.").await?;
+                ctx.reply_quoting("Perintah ini khusus untuk *Owner* bot.").await?;
                 return Ok(());
             }
 
@@ -34,31 +34,32 @@ impl Command for PrivateMode {
                 "on" | "aktif" | "1" | "enable" => {
                     bot.set_private_mode(true);
                     ctx.reply_quoting(
-                        "🔒 *Private Mode: AKTIF*\n\n\
-                         Bot sekarang hanya dapat diakses melalui chat pribadi (DM).\n\
-                         Perintah di dalam grup dinonaktifkan untuk publik."
+                        "*PRIVATE MODE AKTIF*\n\
+                         ────────────────\n\
+                         Bot hanya merespons di chat pribadi."
                     ).await?;
                 }
                 "off" | "mati" | "0" | "disable" => {
                     bot.set_private_mode(false);
                     ctx.reply_quoting(
-                        "🌐 *Private Mode: NONAKTIF*\n\n\
-                         Bot sekarang dapat diakses secara publik (di grup maupun chat pribadi)."
+                        "*PRIVATE MODE NONAKTIF*\n\
+                         ────────────────\n\
+                         Bot dapat diakses di grup dan chat pribadi."
                     ).await?;
                 }
                 _ => {
                     let status_str = if bot.is_private_mode() {
-                        "🔒 *Aktif (ON)* — Hanya Chat Pribadi"
+                        "Aktif — Hanya chat pribadi"
                     } else {
-                        "🌐 *Nonaktif (OFF)* — Publik (Grup & Pribadi)"
+                        "Nonaktif — Grup & chat pribadi"
                     };
 
                     let text = format!(
-                        "⚙️ *PENGATURAN AKSES BOT*\n\n\
-                         Status: {status_str}\n\n\
-                         *Cara Mengubah:*\n\
-                         • */private on* — Kunci akses ke chat pribadi\n\
-                         • */private off* — Buka akses ke grup & pribadi"
+                        "*PRIVATE MODE*\n\
+                         ────────────────\n\
+                         Status : {status_str}\n\n\
+                         • `/private on` — Khusus chat pribadi\n\
+                         • `/private off` — Publik grup & pribadi"
                     );
                     ctx.reply_quoting(text).await?;
                 }

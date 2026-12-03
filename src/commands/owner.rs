@@ -52,7 +52,7 @@ impl Command for Owner {
     }
 
     fn description(&self) -> &'static str {
-        "Kelola nomor owner bot: /owner add|delete|list <nomor>"
+        "Kelola nomor owner bot"
     }
 
     fn execute<'a>(
@@ -63,7 +63,7 @@ impl Command for Owner {
     ) -> BoxFut<'a, CommandResult> {
         Box::pin(async move {
             if !is_owner(ctx, bot).await {
-                ctx.reply_quoting("❌ Perintah ini khusus untuk *Owner* bot.").await?;
+                ctx.reply_quoting("Perintah ini khusus untuk *Owner* bot.").await?;
                 return Ok(());
             }
 
@@ -78,16 +78,15 @@ impl Command for Owner {
                     match target {
                         Some(num) => {
                             if bot.add_owner(num.clone()) {
-                                ctx.reply_quoting(format!("✅ Berhasil menambahkan @{num} ke daftar Owner.")).await?;
+                                ctx.reply_quoting(format!("Berhasil menambahkan @{num} sebagai Owner.")).await?;
                             } else {
-                                ctx.reply_quoting(format!("⚠️ Nomor @{num} sudah terdaftar sebagai Owner.")).await?;
+                                ctx.reply_quoting(format!("Nomor @{num} sudah terdaftar sebagai Owner.")).await?;
                             }
                         }
                         None => {
                             ctx.reply_quoting(
-                                "❌ Masukkan nomor yang valid atau reply pesan user.\n\
-                                 Format didukung: 08..., +62..., 62..., spasi, atau tanda (-).\n\
-                                 Contoh: `/owner add 0812-3456-7890`"
+                                "Masukkan nomor yang valid atau reply pesan user.\n\
+                                 Contoh: `/owner add 081234567890`"
                             ).await?;
                         }
                     }
@@ -97,52 +96,47 @@ impl Command for Owner {
                     match target {
                         Some(num) => {
                             if bot.remove_owner(&num) {
-                                ctx.reply_quoting(format!("🗑️ Berhasil menghapus @{num} dari daftar Owner.")).await?;
+                                ctx.reply_quoting(format!("Berhasil menghapus @{num} dari daftar Owner.")).await?;
                             } else {
-                                ctx.reply_quoting(format!("❌ Nomor @{num} tidak ditemukan di daftar Owner tambahan.")).await?;
+                                ctx.reply_quoting(format!("Nomor @{num} tidak ditemukan di daftar Owner tambahan.")).await?;
                             }
                         }
                         None => {
                             ctx.reply_quoting(
-                                "❌ Masukkan nomor yang valid atau reply pesan user.\n\
-                                 Contoh: `/owner delete 0812-3456-7890`"
+                                "Masukkan nomor yang valid atau reply pesan user.\n\
+                                 Contoh: `/owner del 081234567890`"
                             ).await?;
                         }
                     }
                 }
                 "list" | "daftar" => {
-                    let mut list_text = String::new();
-                    list_text.push_str("╭───[ 👑 *DAFTAR OWNER BOT* ]───\n");
+                    let mut list_text = String::from("*DAFTAR OWNER*\n────────────────\n");
 
-                    // Owner Utama (Nomor Bot / Client PN)
                     if let Some(bot_pn) = ctx.client.pn() {
-                        list_text.push_str(&format!("│ • @{} (Bot / Utama)\n", bot_pn.user_base()));
+                        list_text.push_str(&format!("• @{} — Utama\n", bot_pn.user_base()));
                     } else if let Some(num) = &bot.bot_number {
-                        list_text.push_str(&format!("│ • @{num} (Bot / Utama)\n"));
+                        list_text.push_str(&format!("• @{num} — Utama\n"));
                     }
 
-                    // Owner Tambahan
                     let extras = bot.get_owners();
                     if extras.is_empty() {
-                        list_text.push_str("│ _Tidak ada owner tambahan_\n");
+                        list_text.push_str("_Belum ada owner tambahan_");
                     } else {
                         for num in &extras {
-                            list_text.push_str(&format!("│ • @{num} (Owner Tambahan)\n"));
+                            list_text.push_str(&format!("• @{num} — Tambahan\n"));
                         }
                     }
-                    list_text.push_str("╰─────────────────────────────┈");
-                    ctx.reply_quoting(list_text).await?;
+
+                    ctx.reply_quoting(list_text.trim_end()).await?;
                 }
                 _ => {
                     let guide =
-                        "👑 *MANAJEMEN OWNER BOT*\n\n\
-                         • */owner add <nomor>*\n\
-                           Tambah owner baru (08/62/+62/spasi/-)\n\
-                         • */owner delete <nomor>*\n\
-                           Hapus nomor dari daftar owner\n\
-                         • */owner list*\n\
-                           Lihat seluruh owner yang terdaftar\n\n\
-                         _Tips: Anda juga bisa mereply pesan seseorang lalu ketik `/owner add`._";
+                        "*KELOLA OWNER*\n\
+                         ────────────────\n\
+                         • `/owner add <nomor>` — Tambah owner\n\
+                         • `/owner del <nomor>` — Hapus owner\n\
+                         • `/owner list` — Lihat daftar owner\n\n\
+                         _Bisa juga reply pesan user lalu ketik `/owner add`._";
                     ctx.reply_quoting(guide).await?;
                 }
             }
