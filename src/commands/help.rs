@@ -80,6 +80,7 @@ impl Command for Help {
                  • `/private on|off` — Atur akses grup\n\
                  • `/owner add|del|list` — Kelola owner\n\
                  • `/autoupdate on|off` — Toggle auto-update\n\
+                 • `/update webhook <url>` — Set URL webhook\n\
                  • `/update now` — Update manual sekarang\n"
             } else {
                 ""

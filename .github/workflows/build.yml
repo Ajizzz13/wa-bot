@@ -82,3 +82,15 @@ jobs:
               --title "Latest Build ($SHORT_SHA)" \
               --notes "Commit: $GITHUB_SHA ($BUILT_AT)"
           fi
+
+      - name: Trigger instant auto-update webhook
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.UPDATE_WEBHOOK_URL != ''
+        env:
+          WEBHOOK_URL: ${{ secrets.UPDATE_WEBHOOK_URL }}
+          WEBHOOK_SECRET: ${{ secrets.UPDATE_WEBHOOK_SECRET }}
+        run: |
+          TARGET="${WEBHOOK_URL%/}/webhook"
+          curl -fsS -m 15 -X POST "$TARGET" \
+            -H "X-Update-Secret: $WEBHOOK_SECRET" \
+            -H "Content-Type: application/json" \
+            -d "{\"sha\":\"$GITHUB_SHA\"}" || echo "Webhook tidak terjangkau, bot akan memakai polling cadangan."

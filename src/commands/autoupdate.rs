@@ -4,11 +4,14 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Notify;
 use whatsapp_rust::bot::MessageContext;
 use whatsapp_rust::prelude::*;
 
@@ -21,13 +24,18 @@ pub const BUILD_SHA: &str = match option_env!("WA_BOT_BUILD_SHA") {
     _ => "dev",
 };
 
+const GITHUB_REPO: &str = "Ajizzz13/wa-bot";
 const RELEASE_JSON_URL: &str =
     "https://github.com/Ajizzz13/wa-bot/releases/download/latest/release.json";
 const RELEASE_BIN_URL: &str =
     "https://github.com/Ajizzz13/wa-bot/releases/download/latest/wa-bot-linux-x86_64-musl";
-const CHECK_INTERVAL_SECS: u64 = 600; // 10 menit
+
+const CHECK_INTERVAL_SECS: u64 = 600;
+const DEFAULT_WEBHOOK_PORT: u16 = 9876;
 const MAX_BINARY_BYTES: u64 = 120 * 1024 * 1024;
 const USER_AGENT: &str = "wa-bot-updater/1.0";
+
+static SECRET_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone)]
 pub struct ReleaseInfo {
@@ -35,6 +43,46 @@ pub struct ReleaseInfo {
     pub short_sha: String,
     pub sha256: String,
     pub built_at: String,
+    pub etag: Option<String>,
+}
+
+pub enum ReleaseCheck {
+    NotModified,
+    Available(ReleaseInfo),
+}
+
+pub fn webhook_bind_addr() -> String {
+    if let Ok(addr) = std::env::var("UPDATE_WEBHOOK_ADDR") {
+        let trimmed = addr.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    let port = std::env::var("UPDATE_WEBHOOK_PORT")
+        .ok()
+        .and_then(|p| p.trim().parse::<u16>().ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(DEFAULT_WEBHOOK_PORT);
+    format!("127.0.0.1:{port}")
+}
+
+pub fn webhook_port() -> u16 {
+    webhook_bind_addr()
+        .rsplit(':')
+        .next()
+        .and_then(|p| p.parse::<u16>().ok())
+        .unwrap_or(DEFAULT_WEBHOOK_PORT)
+}
+
+pub fn generate_webhook_secret() -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let seq = SECRET_SEQ.fetch_add(1, Ordering::Relaxed);
+    let seed = format!("{now}:{pid}:{seq}:{}", std::ptr::addr_of!(SECRET_SEQ) as usize);
+    sha256_hex(seed.as_bytes())[..32].to_string()
 }
 
 fn short_sha(sha: &str) -> &str {
@@ -45,7 +93,17 @@ fn short_sha(sha: &str) -> &str {
     }
 }
 
-/// Implementasi ringan FIPS 180-4 SHA-256 tanpa dependensi crate tambahan.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 fn sha256_hex(data: &[u8]) -> String {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
@@ -133,12 +191,32 @@ fn sha256_hex(data: &[u8]) -> String {
     out
 }
 
-pub fn fetch_latest_release(agent: &ureq::Agent) -> Result<ReleaseInfo, String> {
-    let mut resp = agent
+pub fn fetch_release_conditional(
+    agent: &ureq::Agent,
+    if_none_match: Option<&str>,
+) -> Result<ReleaseCheck, String> {
+    let mut req = agent
         .get(RELEASE_JSON_URL)
         .header("User-Agent", USER_AGENT)
+        .header("Cache-Control", "no-cache");
+
+    if let Some(etag) = if_none_match {
+        req = req.header("If-None-Match", etag);
+    }
+
+    let mut resp = req
         .call()
         .map_err(|e| format!("gagal memeriksa release terbaru: {e}"))?;
+
+    if resp.status() == 304 {
+        return Ok(ReleaseCheck::NotModified);
+    }
+
+    let etag = resp
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
 
     let text = resp
         .body_mut()
@@ -159,6 +237,7 @@ pub fn fetch_latest_release(agent: &ureq::Agent) -> Result<ReleaseInfo, String> 
         .and_then(|x| x.as_str())
         .map(|s| s.to_string())
         .unwrap_or_else(|| short_sha(&sha).to_string());
+
     let sha256 = v
         .get("sha256")
         .and_then(|x| x.as_str())
@@ -171,15 +250,22 @@ pub fn fetch_latest_release(agent: &ureq::Agent) -> Result<ReleaseInfo, String> 
         .unwrap_or("-")
         .to_string();
 
-    Ok(ReleaseInfo {
+    Ok(ReleaseCheck::Available(ReleaseInfo {
         sha,
         short_sha: short,
         sha256,
         built_at,
-    })
+        etag,
+    }))
 }
 
-/// Unduh binary terbaru, verifikasi header ELF + SHA-256, lalu swap atomik ke `current_exe`.
+pub fn fetch_latest_release(agent: &ureq::Agent) -> Result<ReleaseInfo, String> {
+    match fetch_release_conditional(agent, None)? {
+        ReleaseCheck::Available(info) => Ok(info),
+        ReleaseCheck::NotModified => Err("respons 304 tanpa If-None-Match".to_string()),
+    }
+}
+
 pub fn download_and_swap_binary(agent: &ureq::Agent, expected_sha256: &str) -> Result<PathBuf, String> {
     let exe_path = std::env::current_exe().map_err(|e| format!("gagal membaca path binary: {e}"))?;
     let new_path = exe_path.with_extension("new");
@@ -223,7 +309,6 @@ pub fn download_and_swap_binary(agent: &ureq::Agent, expected_sha256: &str) -> R
     perms.set_mode(0o755);
     fs::set_permissions(&new_path, perms).map_err(|e| format!("gagal set chmod +x: {e}"))?;
 
-    // Backup binary lama (abaikan jika gagal copy) lalu ganti secara atomik
     let _ = fs::copy(&exe_path, &bak_path);
     fs::rename(&new_path, &exe_path).map_err(|e| {
         let _ = fs::remove_file(&new_path);
@@ -233,7 +318,6 @@ pub fn download_and_swap_binary(agent: &ureq::Agent, expected_sha256: &str) -> R
     Ok(exe_path)
 }
 
-/// Ganti proses saat ini secara langsung dengan binary baru memakai argumen yang sama.
 pub fn restart_self(exe_path: PathBuf) -> ! {
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let err = std::process::Command::new(&exe_path).args(&args).exec();
@@ -249,36 +333,246 @@ fn phone_to_jid(phone: &str) -> Option<Jid> {
     Jid::from_str(&format!("{digits}@s.whatsapp.net")).ok()
 }
 
-/// Background loop pengecekan update berkala (tiap 10 menit saat `auto_update` aktif).
+struct ParsedHttpRequest {
+    method: String,
+    path: String,
+    query_secret: Option<String>,
+    header_secret: Option<String>,
+    force: bool,
+}
+
+fn parse_http_request(raw: &str) -> Option<ParsedHttpRequest> {
+    let mut lines = raw.split("\r\n");
+    let request_line = lines.next()?.trim();
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next()?.to_ascii_uppercase();
+    let target = parts.next()?;
+
+    let (path, query_secret) = match target.split_once('?') {
+        Some((p, q)) => {
+            let mut sec = None;
+            for pair in q.split('&') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    if k == "secret" && !v.is_empty() {
+                        sec = Some(v.to_string());
+                    }
+                }
+            }
+            (p.to_string(), sec)
+        }
+        None => (target.to_string(), None),
+    };
+
+    let mut header_secret = None;
+    let mut force = false;
+
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((name, val)) = line.split_once(':') {
+            let key = name.trim();
+            let v = val.trim();
+            if key.eq_ignore_ascii_case("x-update-secret") {
+                header_secret = Some(v.to_string());
+            } else if key.eq_ignore_ascii_case("x-update-force") {
+                force = v == "1" || v.eq_ignore_ascii_case("true");
+            }
+        }
+    }
+
+    Some(ParsedHttpRequest {
+        method,
+        path,
+        query_secret,
+        header_secret,
+        force,
+    })
+}
+
+async fn write_http_json(stream: &mut TcpStream, status: &str, body: &str) {
+    let resp = format!(
+        "HTTP/1.1 {status}\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n\
+         {body}",
+        body.len()
+    );
+    let _ = stream.write_all(resp.as_bytes()).await;
+    let _ = stream.flush().await;
+}
+
+async fn handle_webhook_conn(
+    mut stream: TcpStream,
+    auto_update_flag: Arc<AtomicBool>,
+    webhook_secret: Arc<RwLock<String>>,
+    update_notify: Arc<Notify>,
+) {
+    let mut buf = [0u8; 8192];
+    let n = match stream.read(&mut buf).await {
+        Ok(n) if n > 0 => n,
+        _ => return,
+    };
+
+    let raw = String::from_utf8_lossy(&buf[..n]);
+    let Some(req) = parse_http_request(&raw) else {
+        write_http_json(&mut stream, "400 Bad Request", r#"{"ok":false,"error":"bad_request"}"#).await;
+        return;
+    };
+
+    if req.method == "GET" && (req.path == "/" || req.path == "/health") {
+        let enabled = auto_update_flag.load(Ordering::Relaxed);
+        let body = format!(
+            r#"{{"ok":true,"sha":"{}","auto_update":{enabled}}}"#,
+            short_sha(BUILD_SHA)
+        );
+        write_http_json(&mut stream, "200 OK", &body).await;
+        return;
+    }
+
+    if req.method == "POST"
+        && (req.path == "/webhook" || req.path == "/update" || req.path == "/")
+    {
+        let expected = webhook_secret
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let provided = req.header_secret.or(req.query_secret).unwrap_or_default();
+
+        if expected.is_empty() || !constant_time_eq(expected.as_bytes(), provided.as_bytes()) {
+            write_http_json(
+                &mut stream,
+                "401 Unauthorized",
+                r#"{"ok":false,"error":"invalid_secret"}"#,
+            )
+            .await;
+            return;
+        }
+
+        if !req.force && !auto_update_flag.load(Ordering::Relaxed) {
+            write_http_json(
+                &mut stream,
+                "200 OK",
+                r#"{"ok":true,"status":"auto_update_disabled"}"#,
+            )
+            .await;
+            return;
+        }
+
+        eprintln!("[AutoUpdate] webhook diterima, memicu pengecekan update instan...");
+        update_notify.notify_one();
+        write_http_json(
+            &mut stream,
+            "202 Accepted",
+            r#"{"ok":true,"status":"triggered"}"#,
+        )
+        .await;
+        return;
+    }
+
+    write_http_json(&mut stream, "404 Not Found", r#"{"ok":false,"error":"not_found"}"#).await;
+}
+
+pub async fn run_webhook_server(
+    auto_update_flag: Arc<AtomicBool>,
+    webhook_secret: Arc<RwLock<String>>,
+    update_notify: Arc<Notify>,
+) {
+    let bind_addr = webhook_bind_addr();
+    loop {
+        match TcpListener::bind(&bind_addr).await {
+            Ok(listener) => {
+                eprintln!("[AutoUpdate] webhook listener aktif di http://{bind_addr}");
+                loop {
+                    match listener.accept().await {
+                        Ok((stream, _)) => {
+                            let flag = Arc::clone(&auto_update_flag);
+                            let sec = Arc::clone(&webhook_secret);
+                            let notify = Arc::clone(&update_notify);
+                            tokio::spawn(async move {
+                                let _ = tokio::time::timeout(
+                                    Duration::from_secs(5),
+                                    handle_webhook_conn(stream, flag, sec, notify),
+                                )
+                                .await;
+                            });
+                        }
+                        Err(e) => {
+                            eprintln!("[AutoUpdate] accept webhook error: {e}");
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("[AutoUpdate] gagal bind webhook {bind_addr}: {e}");
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+        }
+    }
+}
+
 pub async fn run_auto_updater(
     client_slot: Arc<Mutex<Option<Arc<whatsapp_rust::prelude::Client>>>>,
     auto_update_flag: Arc<AtomicBool>,
     extra_owners: Arc<RwLock<Vec<String>>>,
     http: ureq::Agent,
+    update_notify: Arc<Notify>,
 ) {
-    // Tunggu sebentar setelah startup agar koneksi stabil
-    tokio::time::sleep(Duration::from_secs(60)).await;
-    let mut ticker = tokio::time::interval(Duration::from_secs(CHECK_INTERVAL_SECS));
+    let start_at = tokio::time::Instant::now() + Duration::from_secs(60);
+    let mut ticker = tokio::time::interval_at(start_at, Duration::from_secs(CHECK_INTERVAL_SECS));
+    let mut cached_etag: Option<String> = None;
 
     loop {
-        ticker.tick().await;
+        let triggered_by_webhook = tokio::select! {
+            _ = ticker.tick() => false,
+            _ = update_notify.notified() => true,
+        };
+
         if !auto_update_flag.load(Ordering::Relaxed) {
             continue;
         }
 
-        let agent = http.clone();
-        let release = match tokio::task::spawn_blocking(move || fetch_latest_release(&agent)).await {
-            Ok(Ok(rel)) => rel,
-            Ok(Err(e)) => {
-                eprintln!("[AutoUpdate] cek release gagal: {e}");
-                continue;
-            }
-            Err(_) => continue,
-        };
+        let mut release_opt: Option<ReleaseInfo> = None;
+        let attempts = if triggered_by_webhook { 2 } else { 1 };
 
-        if release.sha == BUILD_SHA {
-            continue;
+        for attempt in 0..attempts {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+            let agent = http.clone();
+            let etag_param = if triggered_by_webhook {
+                None
+            } else {
+                cached_etag.clone()
+            };
+
+            match tokio::task::spawn_blocking(move || {
+                fetch_release_conditional(&agent, etag_param.as_deref())
+            })
+            .await
+            {
+                Ok(Ok(ReleaseCheck::NotModified)) => break,
+                Ok(Ok(ReleaseCheck::Available(rel))) => {
+                    if rel.etag.is_some() {
+                        cached_etag = rel.etag.clone();
+                    }
+                    if rel.sha != BUILD_SHA {
+                        release_opt = Some(rel);
+                        break;
+                    }
+                }
+                Ok(Err(e)) => {
+                    eprintln!("[AutoUpdate] cek release gagal: {e}");
+                }
+                Err(_) => {}
+            }
         }
+
+        let Some(release) = release_opt else {
+            continue;
+        };
 
         eprintln!(
             "[AutoUpdate] versi baru terdeteksi: {} -> {}",
@@ -301,13 +595,18 @@ pub async fn run_auto_updater(
             Err(_) => continue,
         };
 
-        // Kirim notifikasi singkat ke owner sebelum restart
         let client_opt = client_slot.lock().ok().and_then(|g| g.clone());
         if let Some(client) = client_opt {
+            let trigger_label = if triggered_by_webhook {
+                "Webhook Instan"
+            } else {
+                "Polling Berkala"
+            };
             let notice = format!(
                 "*AUTO UPDATE*\n\
                  ────────────────\n\
                  Versi : {} -> {}\n\
+                 Pemicu : {trigger_label}\n\
                  Status : Memulai ulang bot...",
                 short_sha(BUILD_SHA),
                 release.short_sha
@@ -341,6 +640,36 @@ pub async fn run_auto_updater(
     }
 }
 
+async fn sync_github_secrets(url: Option<&str>, secret: &str) -> Result<(), String> {
+    let mut pairs: Vec<(&str, String)> = vec![("UPDATE_WEBHOOK_SECRET", secret.to_string())];
+    if let Some(u) = url {
+        pairs.push(("UPDATE_WEBHOOK_URL", u.to_string()));
+    }
+
+    for (key, val) in pairs {
+        let mut cmd = tokio::process::Command::new("gh");
+        cmd.args(["secret", "set", key, "-R", GITHUB_REPO, "--body", &val]);
+        if std::env::var_os("GH_CONFIG_DIR").is_none()
+            && std::path::Path::new("/workspace/.config/gh").exists()
+        {
+            cmd.env("GH_CONFIG_DIR", "/workspace/.config/gh");
+        }
+        let out = cmd
+            .output()
+            .await
+            .map_err(|e| format!("gh CLI tidak tersedia: {e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if err.is_empty() {
+                format!("gh secret set {key} gagal")
+            } else {
+                err
+            });
+        }
+    }
+    Ok(())
+}
+
 impl Command for AutoUpdate {
     fn name(&self) -> &'static str {
         "autoupdate"
@@ -351,7 +680,7 @@ impl Command for AutoUpdate {
     }
 
     fn description(&self) -> &'static str {
-        "Atur auto-update atau update manual"
+        "Atur auto-update instan atau update manual"
     }
 
     fn execute<'a>(
@@ -366,15 +695,26 @@ impl Command for AutoUpdate {
                 return Ok(());
             }
 
-            let arg = args.trim().to_lowercase();
-            match arg.as_str() {
+            let trimmed = args.trim();
+            let (subcmd, rest) = match trimmed.split_once(char::is_whitespace) {
+                Some((s, r)) => (s.trim().to_lowercase(), r.trim()),
+                None => (trimmed.to_lowercase(), ""),
+            };
+
+            match subcmd.as_str() {
                 "on" | "aktif" | "1" | "enable" => {
                     bot.set_auto_update(true);
-                    ctx.reply_quoting(
+                    let port = webhook_port();
+                    let url_info = match bot.get_webhook_url() {
+                        Some(u) => format!("Webhook : `{u}`"),
+                        None => format!("Webhook : Lokal `127.0.0.1:{port}`"),
+                    };
+                    ctx.reply_quoting(format!(
                         "*AUTO UPDATE AKTIF*\n\
                          ────────────────\n\
-                         Bot akan mengecek update otomatis tiap 10 menit.",
-                    )
+                         {url_info}\n\
+                         Cadangan : Polling ETag tiap 10 menit"
+                    ))
                     .await?;
                 }
                 "off" | "mati" | "0" | "disable" => {
@@ -386,8 +726,82 @@ impl Command for AutoUpdate {
                     )
                     .await?;
                 }
+                "rotate" | "rotatesecret" => {
+                    let new_secret = generate_webhook_secret();
+                    bot.set_webhook_secret(new_secret.clone());
+                    let url = bot.get_webhook_url();
+                    let sync_note = match sync_github_secrets(url.as_deref(), &new_secret).await {
+                        Ok(()) => "Sinkron GitHub Secrets : Berhasil".to_string(),
+                        Err(e) => format!("Sinkron GitHub Secrets : Gagal - {e}"),
+                    };
+                    ctx.reply_quoting(format!(
+                        "*WEBHOOK SECRET DIPERBARUI*\n\
+                         ────────────────\n\
+                         Secret : `{new_secret}`\n\
+                         {sync_note}"
+                    ))
+                    .await?;
+                }
+                "webhook" | "tunnel" | "hook" => {
+                    let port = webhook_port();
+                    let secret = bot.get_webhook_secret();
+
+                    if rest.is_empty() {
+                        let current_url = bot
+                            .get_webhook_url()
+                            .unwrap_or_else(|| "Belum diatur".to_string());
+                        let text = format!(
+                            "*WEBHOOK AUTO UPDATE*\n\
+                             ────────────────\n\
+                             Listener : `127.0.0.1:{port}`\n\
+                             URL Tunnel : `{current_url}`\n\
+                             Secret : `{secret}`\n\n\
+                             *Cara Pakai OpenTunnel:*\n\
+                             1. Jalankan tunnel ke port `{port}`\n\
+                             2. Kirim `/update webhook https://<domain-tunnel>`\n\
+                             3. Atur `/autoupdate on`"
+                        );
+                        ctx.reply_quoting(text).await?;
+                        return Ok(());
+                    }
+
+                    let lower_rest = rest.to_lowercase();
+                    if lower_rest == "off" || lower_rest == "clear" || lower_rest == "hapus" {
+                        bot.set_webhook_url(None);
+                        ctx.reply_quoting("URL webhook dihapus. Bot memakai polling cadangan.").await?;
+                        return Ok(());
+                    }
+
+                    let clean_url = rest.trim().trim_end_matches('/').to_string();
+                    if !clean_url.starts_with("http://") && !clean_url.starts_with("https://") {
+                        ctx.reply_quoting(
+                            "URL harus diawali `https://` atau `http://`.\nContoh: `/update webhook https://<domain-tunnel>`",
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+
+                    bot.set_webhook_url(Some(clean_url.clone()));
+                    let sync_msg = match sync_github_secrets(Some(&clean_url), &secret).await {
+                        Ok(()) => "GitHub Secrets `UPDATE_WEBHOOK_URL` & `UPDATE_WEBHOOK_SECRET` otomatis tersinkron.".to_string(),
+                        Err(e) => format!(
+                            "Tersimpan lokal, tapi sinkron `gh` gagal: {e}\n\n\
+                             Set manual di GitHub Secrets:\n\
+                             • `UPDATE_WEBHOOK_URL` = `{clean_url}`\n\
+                             • `UPDATE_WEBHOOK_SECRET` = `{secret}`"
+                        ),
+                    };
+
+                    ctx.reply_quoting(format!(
+                        "*WEBHOOK TERSIMPAN*\n\
+                         ────────────────\n\
+                         URL : `{clean_url}`\n\
+                         {sync_msg}"
+                    ))
+                    .await?;
+                }
                 "now" | "cek" | "check" | "force" => {
-                    let force = arg == "force";
+                    let force = subcmd == "force";
                     let _ = ctx.react("⏳").await;
 
                     let agent = bot.http.clone();
@@ -458,17 +872,23 @@ impl Command for AutoUpdate {
                 }
                 _ => {
                     let status = if bot.is_auto_update() {
-                        "Aktif — Cek tiap 10 menit"
+                        "Aktif — Webhook instan + polling 10m"
                     } else {
                         "Nonaktif"
                     };
+                    let url_str = bot
+                        .get_webhook_url()
+                        .unwrap_or_else(|| "Belum diatur".to_string());
                     let text = format!(
                         "*AUTO UPDATE*\n\
                          ────────────────\n\
                          Status : {status}\n\
-                         Versi : `{}`\n\n\
+                         Versi : `{}`\n\
+                         Webhook : `{url_str}`\n\n\
                          • `/autoupdate on` — Aktifkan auto-update\n\
                          • `/autoupdate off` — Matikan auto-update\n\
+                         • `/update webhook <url>` — Set URL OpenTunnel\n\
+                         • `/update rotate` — Ganti secret webhook\n\
                          • `/update now` — Cek & update sekarang\n\
                          • `/update force` — Paksa pasang ulang latest",
                         short_sha(BUILD_SHA)
@@ -495,5 +915,23 @@ mod tests {
             sha256_hex(b""),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
+    }
+
+    #[test]
+    fn parses_webhook_headers_and_query() {
+        let raw = "POST /webhook?secret=abc HTTP/1.1\r\nHost: localhost\r\nX-Update-Secret: topsecret\r\nX-Update-Force: 1\r\n\r\n";
+        let req = parse_http_request(raw).expect("valid request");
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.path, "/webhook");
+        assert_eq!(req.query_secret.as_deref(), Some("abc"));
+        assert_eq!(req.header_secret.as_deref(), Some("topsecret"));
+        assert!(req.force);
+    }
+
+    #[test]
+    fn constant_time_secret_check() {
+        assert!(constant_time_eq(b"secret123", b"secret123"));
+        assert!(!constant_time_eq(b"secret123", b"secret124"));
+        assert!(!constant_time_eq(b"secret123", b"secret12"));
     }
 }

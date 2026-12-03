@@ -65,6 +65,8 @@ struct BotSettings {
     group_mode: group_access::GroupMode,
     group_whitelist: Vec<String>,
     group_blacklist: Vec<String>,
+    webhook_secret: String,
+    webhook_url: Option<String>,
 }
 
 impl Default for BotSettings {
@@ -76,12 +78,15 @@ impl Default for BotSettings {
             group_mode: group_access::GroupMode::All,
             group_whitelist: Vec::new(),
             group_blacklist: Vec::new(),
+            webhook_secret: String::new(),
+            webhook_url: None,
         }
     }
 }
 
 fn load_settings() -> BotSettings {
     let mut st = BotSettings::default();
+    let mut needs_persist = false;
     if let Ok(content) = std::fs::read_to_string(SETTINGS_FILE) {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
             st.private_mode = val.get("private_mode").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -104,7 +109,38 @@ fn load_settings() -> BotSettings {
                 .unwrap_or(group_access::GroupMode::All);
             st.group_whitelist = parse_list("group_whitelist");
             st.group_blacklist = parse_list("group_blacklist");
+            st.webhook_secret = val
+                .get("webhook_secret")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            st.webhook_url = val
+                .get("webhook_url")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
         }
+    }
+    if let Ok(env_secret) = std::env::var("UPDATE_WEBHOOK_SECRET") {
+        let trimmed = env_secret.trim();
+        if !trimmed.is_empty() {
+            st.webhook_secret = trimmed.to_string();
+        }
+    }
+    if st.webhook_secret.is_empty() {
+        st.webhook_secret = autoupdate::generate_webhook_secret();
+        needs_persist = true;
+    }
+    if st.webhook_url.is_none() {
+        if let Ok(env_url) = std::env::var("UPDATE_WEBHOOK_URL") {
+            let trimmed = env_url.trim();
+            if !trimmed.is_empty() {
+                st.webhook_url = Some(trimmed.to_string());
+            }
+        }
+    }
+    if needs_persist {
+        save_settings(&st);
     }
     st
 }
@@ -117,6 +153,8 @@ fn save_settings(st: &BotSettings) {
         "group_mode": st.group_mode.as_str(),
         "group_whitelist": st.group_whitelist,
         "group_blacklist": st.group_blacklist,
+        "webhook_secret": st.webhook_secret,
+        "webhook_url": st.webhook_url,
     });
     if let Ok(j) = serde_json::to_string_pretty(&val) {
         let _ = std::fs::write(SETTINGS_FILE, j);
@@ -135,6 +173,9 @@ pub struct BotContext {
     pub group_mode: Arc<std::sync::RwLock<group_access::GroupMode>>,
     pub group_whitelist: Arc<std::sync::RwLock<Vec<String>>>,
     pub group_blacklist: Arc<std::sync::RwLock<Vec<String>>>,
+    pub webhook_secret: Arc<std::sync::RwLock<String>>,
+    pub webhook_url: Arc<std::sync::RwLock<Option<String>>>,
+    pub update_notify: Arc<tokio::sync::Notify>,
     pub games: Arc<games::GameManager>,
     pub schedules: Arc<std::sync::RwLock<Vec<online::OnlineSchedule>>>,
     pub last_view_once: Arc<std::sync::RwLock<std::collections::HashMap<String, Arc<whatsapp_rust::prelude::wa::Message>>>>,
@@ -149,6 +190,8 @@ impl BotContext {
             group_mode: self.get_group_mode(),
             group_whitelist: self.get_whitelist(),
             group_blacklist: self.get_blacklist(),
+            webhook_secret: self.get_webhook_secret(),
+            webhook_url: self.get_webhook_url(),
         };
         save_settings(&st);
     }
@@ -168,6 +211,28 @@ impl BotContext {
 
     pub fn set_auto_update(&self, enabled: bool) {
         self.auto_update.store(enabled, Ordering::Relaxed);
+        self.persist_settings();
+    }
+
+    pub fn get_webhook_secret(&self) -> String {
+        self.webhook_secret.read().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    pub fn set_webhook_secret(&self, secret: String) {
+        if let Ok(mut g) = self.webhook_secret.write() {
+            *g = secret;
+        }
+        self.persist_settings();
+    }
+
+    pub fn get_webhook_url(&self) -> Option<String> {
+        self.webhook_url.read().ok().and_then(|g| g.clone())
+    }
+
+    pub fn set_webhook_url(&self, url: Option<String>) {
+        if let Ok(mut g) = self.webhook_url.write() {
+            *g = url;
+        }
         self.persist_settings();
     }
 
@@ -495,6 +560,9 @@ impl CommandRegistry {
                 group_mode: Arc::new(std::sync::RwLock::new(st.group_mode)),
                 group_whitelist: Arc::new(std::sync::RwLock::new(st.group_whitelist)),
                 group_blacklist: Arc::new(std::sync::RwLock::new(st.group_blacklist)),
+                webhook_secret: Arc::new(std::sync::RwLock::new(st.webhook_secret)),
+                webhook_url: Arc::new(std::sync::RwLock::new(st.webhook_url)),
+                update_notify: Arc::new(tokio::sync::Notify::new()),
                 games: Arc::new(games::GameManager::new()),
                 schedules: Arc::new(std::sync::RwLock::new(online::load_schedules())),
                 last_view_once: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
