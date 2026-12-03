@@ -562,6 +562,28 @@ fn build_carousel_message(
     msg
 }
 
+pub const IG_USER_AGENT: &str = USER_AGENT;
+
+/// Resolve URL stream video Instagram saja (menolak foto tunggal dan carousel foto).
+pub fn resolve_instagram_video_url(agent: &ureq::Agent, url: &str) -> Result<String, String> {
+    let shortcode = extract_shortcode(url)
+        .ok_or_else(|| "Format link Instagram tidak dikenali.".to_string())?;
+
+    let post = try_extract_from_web_html(agent, url, shortcode)
+        .or_else(|| id_to_pk(shortcode).and_then(|pk| try_native_info_api(agent, pk)))
+        .or_else(|| try_extract_from_og_meta(agent, shortcode))
+        .ok_or_else(|| "Gagal mengekstrak media Instagram. Pastikan post bersifat publik.".to_string())?;
+
+    if post.items.len() != 1 || post.items[0].kind != IgMediaKind::Video {
+        return Err(
+            "Link Instagram ini berupa foto/slide. SW Grup hanya mendukung format video tunggal."
+                .to_string(),
+        );
+    }
+
+    Ok(post.items[0].url.clone())
+}
+
 impl Command for Instagram {
     fn name(&self) -> &'static str {
         "ig"

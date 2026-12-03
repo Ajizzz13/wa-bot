@@ -319,6 +319,22 @@ fn build_photo_carousel(
     msg
 }
 
+pub const TIKTOK_USER_AGENT: &str = USER_AGENT;
+
+/// Resolve URL stream video TikTok saja (menolak foto slide).
+pub fn resolve_tiktok_video_url(url: &str) -> Result<(String, ureq::Agent), String> {
+    let (extracted, agent) = try_extract_native(url)
+        .or_else(|| try_extract_tikwm(url))
+        .ok_or_else(|| "Gagal mengekstrak media TikTok. Pastikan post bersifat publik.".to_string())?;
+
+    match extracted.media {
+        TikTokMedia::Video(stream_url) => Ok((stream_url, agent)),
+        TikTokMedia::Photos(_) => {
+            Err("Link TikTok ini berupa foto/slide. SW Grup hanya mendukung format video.".to_string())
+        }
+    }
+}
+
 impl Command for TikTok {
     fn name(&self) -> &'static str {
         "tt"

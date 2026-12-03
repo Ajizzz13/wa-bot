@@ -5,10 +5,15 @@ use whatsapp_rust::download::DownloadLimits;
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::wacore::download::MediaType;
 
+use super::facebook::{resolve_facebook_video_url, FB_USER_AGENT};
 use super::group_access::normalize_group_id;
+use super::instagram::{resolve_instagram_video_url, IG_USER_AGENT};
+use super::tiktok::{resolve_tiktok_video_url, TIKTOK_USER_AGENT};
 use super::{is_group_chat, is_owner, BotContext, BoxFut, Command, CommandResult};
 
 pub struct SwGc;
+
+const MAX_SW_VIDEO_BYTES: u64 = 60 * 1024 * 1024;
 
 enum SwMedia<'a> {
     Image(&'a wa::message::ImageMessage),
@@ -16,10 +21,16 @@ enum SwMedia<'a> {
     Audio(&'a wa::message::AudioMessage),
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct DownloaderSpec {
+    platform: String,
+    url: String,
+    caption: Option<String>,
+}
+
 fn extract_sw_media(msg: &wa::Message) -> Option<SwMedia<'_>> {
     let base = msg.get_base_message();
 
-    // 1. Media langsung dengan caption /swgc
     if let Some(img) = base.image_message.as_option() {
         return Some(SwMedia::Image(img));
     }
@@ -30,7 +41,6 @@ fn extract_sw_media(msg: &wa::Message) -> Option<SwMedia<'_>> {
         return Some(SwMedia::Audio(aud));
     }
 
-    // 2. Reply ke pesan media dengan /swgc
     if let Some(ext) = base.extended_text_message.as_option() {
         if let Some(ctx_info) = ext.context_info.as_option() {
             if let Some(quoted) = ctx_info.quoted_message.as_option() {
@@ -51,11 +61,51 @@ fn extract_sw_media(msg: &wa::Message) -> Option<SwMedia<'_>> {
     None
 }
 
+/// Parse pola `-- <platform> <url> [caption]` dari bagian teks setelah `--`.
+fn parse_downloader_spec(after_dash: &str) -> Result<DownloaderSpec, &'static str> {
+    let s = after_dash.trim();
+    let Some((plat_raw, rest)) = s.split_once(char::is_whitespace) else {
+        return Err("Format: `/swgc [id_grup] -- tt|ig|fb <url> [caption]`");
+    };
+    let platform = plat_raw.trim().trim_start_matches('/').to_lowercase();
+    let rest = rest.trim();
+
+    let (url, caption) = match rest.split_once(char::is_whitespace) {
+        Some((u, cap)) => {
+            let c = cap.trim();
+            (
+                u.trim().to_string(),
+                if c.is_empty() { None } else { Some(c.to_string()) },
+            )
+        }
+        None => (rest.to_string(), None),
+    };
+
+    if !url.starts_with("http") {
+        return Err("URL tidak valid. Contoh: `/swgc <id_grup> -- tt https://vt.tiktok.com/...`");
+    }
+
+    Ok(DownloaderSpec {
+        platform,
+        url,
+        caption,
+    })
+}
+
+/// Pisahkan argumen sebelum `--` (untuk target grup / teks biasa) dan setelah `--` (mode downloader).
+fn split_downloader_args(args: &str) -> (&str, Option<&str>) {
+    if let Some(rest) = args.trim_start().strip_prefix("-- ") {
+        return ("", Some(rest));
+    }
+    if let Some((before, after)) = args.split_once(" -- ") {
+        return (before.trim(), Some(after.trim()));
+    }
+    (args.trim(), None)
+}
+
 /// Parse target grup + sisa teks/caption.
-/// - Jika argumen pertama adalah ID grup (`120363...@g.us` atau angka >=8 digit), kirim ke grup itu.
-/// - Jika tidak, gunakan grup tempat command dijalankan.
-fn parse_target_and_text(ctx: &MessageContext, args: &str) -> Result<(Jid, String), &'static str> {
-    let trimmed = args.trim();
+fn parse_target_and_text(ctx: &MessageContext, before: &str) -> Result<(Jid, String), &'static str> {
+    let trimmed = before.trim();
     if let Some((first, rest)) = trimmed.split_once(' ') {
         if let Some(gc_id) = normalize_group_id(first) {
             if let Ok(jid) = Jid::from_str(&gc_id) {
@@ -74,7 +124,7 @@ fn parse_target_and_text(ctx: &MessageContext, args: &str) -> Result<(Jid, Strin
         return Ok((ctx.info.source.chat.clone(), trimmed.to_string()));
     }
 
-    Err("Jalankan `/swgc` di dalam grup, atau sertakan ID grup: `/swgc <id_grup> <teks>`")
+    Err("Jalankan `/swgc` di dalam grup, atau sertakan ID grup: `/swgc <id_grup> <teks>` atau `/swgc <id_grup> -- tt <url>`")
 }
 
 fn wrap_group_status(inner: wa::Message) -> wa::Message {
@@ -112,7 +162,9 @@ impl Command for SwGc {
                 return Ok(());
             }
 
-            let (target_jid, text_arg) = match parse_target_and_text(ctx, args) {
+            let (before_dash, after_dash) = split_downloader_args(args);
+
+            let (target_jid, text_arg) = match parse_target_and_text(ctx, before_dash) {
                 Ok(res) => res,
                 Err(msg) => {
                     ctx.reply_quoting(msg).await?;
@@ -120,14 +172,140 @@ impl Command for SwGc {
                 }
             };
 
+            // ── Mode Advance: Downloader Video -> SW Grup (`/swgc [id] -- tt|ig|fb <url> [caption]`)
+            if let Some(dl_raw) = after_dash {
+                let spec = match parse_downloader_spec(dl_raw) {
+                    Ok(s) => s,
+                    Err(msg) => {
+                        ctx.reply_quoting(msg).await?;
+                        return Ok(());
+                    }
+                };
+
+                if matches!(spec.platform.as_str(), "yt" | "youtube" | "ytdl" | "ytmp3") {
+                    ctx.reply_quoting(
+                        "YouTube tidak didukung untuk SW Grup karena mayoritas video berdurasi panjang. Gunakan `tt`, `ig`, atau `fb`.",
+                    )
+                    .await?;
+                    return Ok(());
+                }
+
+                let _ = ctx.react("⏳").await;
+                let _media_permit = bot
+                    .media_permits
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .expect("media semaphore must remain open");
+                let _media_heap = super::MediaHeapGuard;
+
+                let http = bot.http.clone();
+                let url_owned = spec.url.clone();
+                let plat = spec.platform.clone();
+
+                let resolved: Result<(String, ureq::Agent, &'static str, Option<&'static str>, &'static str), String> =
+                    match tokio::task::spawn_blocking(move || match plat.as_str() {
+                        "tt" | "tiktok" => {
+                            let (stream_url, ag) = resolve_tiktok_video_url(&url_owned)?;
+                            Ok((
+                                stream_url,
+                                ag,
+                                TIKTOK_USER_AGENT,
+                                Some("https://www.tiktok.com/"),
+                                "TikTok Video",
+                            ))
+                        }
+                        "ig" | "instagram" | "reel" | "reels" => {
+                            let stream_url = resolve_instagram_video_url(&http, &url_owned)?;
+                            Ok((
+                                stream_url,
+                                http,
+                                IG_USER_AGENT,
+                                Some("https://www.instagram.com/"),
+                                "Instagram Video",
+                            ))
+                        }
+                        "fb" | "facebook" => {
+                            let stream_url = resolve_facebook_video_url(&url_owned)?;
+                            Ok((stream_url, http, FB_USER_AGENT, None, "Facebook Video"))
+                        }
+                        _ => Err("Platform tidak didukung. Gunakan `tt`, `ig`, atau `fb`.".to_string()),
+                    })
+                    .await
+                    {
+                        Ok(r) => r,
+                        Err(e) => Err(format!("task ekstraksi gagal: {e}")),
+                    };
+
+                let (stream_url, agent, ua, referer, kind_label) = match resolved {
+                    Ok(v) => v,
+                    Err(e) => {
+                        ctx.reply_quoting(e).await?;
+                        return Ok(());
+                    }
+                };
+
+                let upload = match super::stream_download_and_upload(
+                    &ctx.client,
+                    agent,
+                    stream_url,
+                    ua,
+                    referer,
+                    MAX_SW_VIDEO_BYTES,
+                    MediaType::Video,
+                )
+                .await
+                {
+                    Ok(u) => u,
+                    Err(e) => {
+                        ctx.reply_quoting(format!("Gagal mengunduh video untuk SW Grup: {e}"))
+                            .await?;
+                        return Ok(());
+                    }
+                };
+
+                let mut new_vid = wa::message::VideoMessage::default();
+                new_vid.url = Some(upload.url);
+                new_vid.direct_path = Some(upload.direct_path);
+                new_vid.media_key = Some(upload.media_key.to_vec());
+                new_vid.file_enc_sha256 = Some(upload.file_enc_sha256.to_vec());
+                new_vid.file_sha256 = Some(upload.file_sha256.to_vec());
+                new_vid.file_length = Some(upload.file_length);
+                new_vid.media_key_timestamp = Some(upload.media_key_timestamp);
+                new_vid.mimetype = Some("video/mp4".to_string());
+                new_vid.caption = spec.caption;
+
+                let mut inner = wa::Message::default();
+                inner.video_message = MessageField::some(new_vid);
+
+                let status_msg = wrap_group_status(inner);
+                if let Err(e) = ctx.client.send_message(target_jid.clone(), status_msg).await {
+                    ctx.reply_quoting(format!("Gagal mengirim SW Grup: {e}"))
+                        .await?;
+                    return Ok(());
+                }
+
+                if target_jid != ctx.info.source.chat {
+                    ctx.reply_quoting(format!(
+                        "*SW GRUP TERKIRIM*\n────────────────\nSumber : {kind_label}\nTarget : `{target_jid}`"
+                    ))
+                    .await?;
+                }
+                let _ = ctx.react("✅").await;
+                return Ok(());
+            }
+
+            // ── Mode Standar: Teks / Media langsung atau Reply
             let media = extract_sw_media(&ctx.message);
             if media.is_none() && text_arg.is_empty() {
                 ctx.reply_quoting(
                     "*SW GRUP*\n\
                      ────────────────\n\
-                     • `/swgc <teks>` — SW Grup teks\n\
+                     • `/swgc <teks>` — SW teks\n\
                      • Reply foto/video/audio + `/swgc [caption]`\n\
-                     • Dari DM : `/swgc <id_grup> <teks>`",
+                     • `/swgc <id> -- tt <url> [caption]`\n\
+                     • `/swgc <id> -- ig <url> [caption]`\n\
+                     • `/swgc <id> -- fb <url> [caption]`",
                 )
                 .await?;
                 return Ok(());
@@ -284,5 +462,29 @@ impl Command for SwGc {
             let _ = ctx.react("✅").await;
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_and_parses_downloader_spec() {
+        let (before, after) = split_downloader_args(
+            "120363123456789012@g.us -- tt https://vt.tiktok.com/abc/ Halo dunia",
+        );
+        assert_eq!(before, "120363123456789012@g.us");
+        let spec = parse_downloader_spec(after.unwrap()).expect("spec");
+        assert_eq!(spec.platform, "tt");
+        assert_eq!(spec.url, "https://vt.tiktok.com/abc/");
+        assert_eq!(spec.caption.as_deref(), Some("Halo dunia"));
+
+        let (before2, after2) = split_downloader_args("-- ig https://www.instagram.com/reel/XYZ/");
+        assert_eq!(before2, "");
+        let spec2 = parse_downloader_spec(after2.unwrap()).expect("spec2");
+        assert_eq!(spec2.platform, "ig");
+        assert_eq!(spec2.url, "https://www.instagram.com/reel/XYZ/");
+        assert_eq!(spec2.caption, None);
     }
 }

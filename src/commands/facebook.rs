@@ -141,6 +141,16 @@ fn try_extract_fallback(url: &str) -> Option<ExtractedFbVideo> {
     Some(ExtractedFbVideo { title, stream_url })
 }
 
+pub const FB_USER_AGENT: &str = USER_AGENT;
+
+/// Resolve URL stream video Facebook saja.
+pub fn resolve_facebook_video_url(url: &str) -> Result<String, String> {
+    let extracted = try_extract_native(url)
+        .or_else(|| try_extract_fallback(url))
+        .ok_or_else(|| "Gagal mengekstrak video Facebook. Pastikan video bersifat publik.".to_string())?;
+    Ok(extracted.stream_url)
+}
+
 impl Command for Facebook {
     fn name(&self) -> &'static str {
         "fb"
