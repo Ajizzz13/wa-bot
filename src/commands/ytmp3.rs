@@ -1,3 +1,4 @@
+use std::io::{BufWriter, Read, Write};
 use std::process::Command as StdCommand;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -5,57 +6,109 @@ use whatsapp_rust::bot::MessageContext;
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::wacore::download::MediaType;
 
-use super::youtube::{extract_video_id, resolve_audio_stream, MAX_AUDIO_BYTES, MAX_VIDEO_BYTES};
+use super::youtube::{extract_video_id, resolve_video_stream, MAX_VIDEO_BYTES};
 use super::{BotContext, BoxFut, Command, CommandResult};
 
 pub struct YtMp3;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Konversi fallback (hanya dipakai jika stream bukan `audio/mp4`, misal WebM atau muxed video MP4).
-fn transcode_to_mp3(raw_audio: Vec<u8>, src_mime: String) -> (Vec<u8>, String) {
+/// Unduh stream Android MP4 langsung ke file sementara (hemat RAM),
+/// lalu ekstrak track audionya menjadi MP3 murni 128 kbps via ffmpeg
+/// (fallback ke stream-copy M4A jika encoder libmp3lame tidak tersedia).
+fn download_and_extract_mp3(
+    agent: &ureq::Agent,
+    stream_url: &str,
+    user_agent: &str,
+) -> Result<(Vec<u8>, &'static str, &'static str), String> {
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let ext = if src_mime.contains("webm") {
-        "webm"
-    } else if src_mime.contains("video/mp4") {
-        "mp4"
-    } else {
-        "m4a"
-    };
-    let fallback_mime = if src_mime.starts_with("audio/") {
-        src_mime
-    } else {
-        "audio/mp4".to_string()
-    };
-
     let tmp_dir = std::env::temp_dir();
-    let in_path = tmp_dir.join(format!("wabot_yt_{pid}_{seq}.{ext}"));
-    let out_path = tmp_dir.join(format!("wabot_yt_{pid}_{seq}.mp3"));
+    let in_path = tmp_dir.join(format!("wabot_yt_{pid}_{seq}.mp4"));
+    let out_mp3 = tmp_dir.join(format!("wabot_yt_{pid}_{seq}.mp3"));
+    let out_m4a = tmp_dir.join(format!("wabot_yt_{pid}_{seq}.m4a"));
 
-    if std::fs::write(&in_path, &raw_audio).is_err() {
-        return (raw_audio, fallback_mime);
+    let mut resp = agent
+        .get(stream_url)
+        .header("User-Agent", user_agent)
+        .call()
+        .map_err(|e| format!("gagal mengunduh stream: {e}"))?;
+
+    let mut total_bytes: u64 = 0;
+    {
+        let file = std::fs::File::create(&in_path)
+            .map_err(|e| format!("gagal membuat file sementara: {e}"))?;
+        let mut writer = BufWriter::with_capacity(64 * 1024, file);
+        let mut reader = resp.body_mut().as_reader().take(MAX_VIDEO_BYTES + 1);
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = reader
+                .read(&mut buf)
+                .map_err(|e| format!("gagal membaca stream: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            total_bytes += n as u64;
+            if total_bytes > MAX_VIDEO_BYTES {
+                let _ = std::fs::remove_file(&in_path);
+                return Err("ukuran video sumber melebihi batas 60 MB".to_string());
+            }
+            writer
+                .write_all(&buf[..n])
+                .map_err(|e| format!("gagal menulis file sementara: {e}"))?;
+        }
+        writer
+            .flush()
+            .map_err(|e| format!("gagal flush file sementara: {e}"))?;
     }
 
-    let status = StdCommand::new("ffmpeg")
+    if total_bytes == 0 {
+        let _ = std::fs::remove_file(&in_path);
+        return Err("stream audio kosong".to_string());
+    }
+
+    // 1. Konversi ke MP3 murni (128 kbps)
+    let mp3_ok = StdCommand::new("ffmpeg")
         .args(["-y", "-loglevel", "error", "-i"])
         .arg(&in_path)
         .args(["-vn", "-c:a", "libmp3lame", "-b:a", "128k"])
-        .arg(&out_path)
-        .status();
+        .arg(&out_mp3)
+        .status()
+        .is_ok_and(|s| s.success());
 
+    if mp3_ok {
+        let bytes = std::fs::read(&out_mp3).ok().filter(|b| !b.is_empty());
+        let _ = std::fs::remove_file(&in_path);
+        let _ = std::fs::remove_file(&out_mp3);
+        if let Some(b) = bytes {
+            return Ok((b, "audio/mpeg", "MP3"));
+        }
+    }
+
+    // 2. Fallback cepat: stream-copy AAC audio-only (-vn -c:a copy) tanpa re-encode
+    let m4a_ok = StdCommand::new("ffmpeg")
+        .args(["-y", "-loglevel", "error", "-i"])
+        .arg(&in_path)
+        .args(["-vn", "-c:a", "copy", "-movflags", "+faststart"])
+        .arg(&out_m4a)
+        .status()
+        .is_ok_and(|s| s.success());
+
+    let _ = std::fs::remove_file(&out_mp3);
+    if m4a_ok {
+        let bytes = std::fs::read(&out_m4a).ok().filter(|b| !b.is_empty());
+        let _ = std::fs::remove_file(&in_path);
+        let _ = std::fs::remove_file(&out_m4a);
+        if let Some(b) = bytes {
+            return Ok((b, "audio/mp4", "M4A"));
+        }
+    }
+
+    // 3. Fallback terakhir jika ffmpeg tidak terpasang sama sekali
+    let _ = std::fs::remove_file(&out_m4a);
+    let raw = std::fs::read(&in_path).map_err(|e| format!("gagal membaca file: {e}"))?;
     let _ = std::fs::remove_file(&in_path);
-
-    let result = match status {
-        Ok(s) if s.success() => match std::fs::read(&out_path) {
-            Ok(mp3_bytes) if !mp3_bytes.is_empty() => (mp3_bytes, "audio/mpeg".to_string()),
-            _ => (raw_audio, fallback_mime),
-        },
-        _ => (raw_audio, fallback_mime),
-    };
-
-    let _ = std::fs::remove_file(&out_path);
-    result
+    Ok((raw, "audio/mp4", "M4A"))
 }
 
 impl Command for YtMp3 {
@@ -68,7 +121,7 @@ impl Command for YtMp3 {
     }
 
     fn description(&self) -> &'static str {
-        "Download audio YouTube"
+        "Download audio YouTube MP3"
     }
 
     fn execute<'a>(
@@ -103,14 +156,19 @@ impl Command for YtMp3 {
 
             let agent = bot.http.clone();
             let vid_owned = video_id.clone();
-            let resolved = match tokio::task::spawn_blocking(move || {
-                resolve_audio_stream(&agent, &vid_owned)
-            })
+            let (title, audio_bytes, final_mime, fmt_label) = match tokio::task::spawn_blocking(
+                move || -> Result<_, String> {
+                    let resolved = resolve_video_stream(&agent, &vid_owned)?;
+                    let (bytes, mime, label) =
+                        download_and_extract_mp3(&agent, &resolved.url, resolved.user_agent)?;
+                    Ok((resolved.title, bytes, mime, label))
+                },
+            )
             .await
             {
-                Ok(Ok(r)) => r,
+                Ok(Ok(res)) => res,
                 Ok(Err(e)) => {
-                    ctx.reply_quoting(format!("Gagal mengekstrak audio: {e}")).await?;
+                    ctx.reply_quoting(format!("Gagal mengunduh audio: {e}")).await?;
                     return Ok(());
                 }
                 Err(e) => {
@@ -119,79 +177,11 @@ impl Command for YtMp3 {
                 }
             };
 
-            // Jalur cepat: stream audio-only M4A (AAC 128 kbps) langsung di-encrypt & upload streaming
-            // tanpa perlu transcode ffmpeg (hemat CPU 1-3 detik & ukuran tetap ~1 MB/menit)
-            let (upload, final_mime, fmt_label) =
-                if resolved.is_audio_only && resolved.mime == "audio/mp4" {
-                    let up = match super::stream_download_and_upload(
-                        &ctx.client,
-                        bot.http.clone(),
-                        resolved.url,
-                        resolved.user_agent,
-                        None,
-                        MAX_AUDIO_BYTES,
-                        MediaType::Audio,
-                    )
-                    .await
-                    {
-                        Ok(u) => u,
-                        Err(e) => {
-                            ctx.reply_quoting(format!("Gagal mengunduh audio: {e}")).await?;
-                            return Ok(());
-                        }
-                    };
-                    (up, "audio/mp4".to_string(), "M4A")
-                } else {
-                    // Fallback (WebM / muxed video): ekstrak audio murni via ffmpeg ke MP3
-                    let agent2 = bot.http.clone();
-                    let url2 = resolved.url;
-                    let ua2 = resolved.user_agent;
-                    let src_mime = resolved.mime;
-                    let limit = if resolved.is_audio_only {
-                        MAX_AUDIO_BYTES
-                    } else {
-                        MAX_VIDEO_BYTES
-                    };
-
-                    let (audio_bytes, mime) = match tokio::task::spawn_blocking(move || -> Result<_, String> {
-                        let mut resp = agent2
-                            .get(&url2)
-                            .header("User-Agent", ua2)
-                            .call()
-                            .map_err(|e| format!("gagal mengunduh stream: {e}"))?;
-                        let raw = resp
-                            .body_mut()
-                            .with_config()
-                            .limit(limit)
-                            .read_to_vec()
-                            .map_err(|e| format!("gagal membaca stream: {e}"))?;
-                        if raw.is_empty() {
-                            return Err("stream audio kosong".to_string());
-                        }
-                        Ok(transcode_to_mp3(raw, src_mime))
-                    })
-                    .await
-                    {
-                        Ok(Ok(res)) => res,
-                        Ok(Err(e)) => {
-                            ctx.reply_quoting(format!("Gagal mengunduh audio: {e}")).await?;
-                            return Ok(());
-                        }
-                        Err(e) => {
-                            ctx.reply_quoting(format!("Gagal memproses audio: {e}")).await?;
-                            return Ok(());
-                        }
-                    };
-
-                    let label = if mime == "audio/mpeg" { "MP3" } else { "M4A" };
-                    let up = ctx
-                        .client
-                        .upload(audio_bytes, MediaType::Audio, Default::default())
-                        .await?;
-                    (up, mime, label)
-                };
-
-            let size_mb = upload.file_length as f64 / (1024.0 * 1024.0);
+            let size_mb = audio_bytes.len() as f64 / (1024.0 * 1024.0);
+            let upload = ctx
+                .client
+                .upload(audio_bytes, MediaType::Audio, Default::default())
+                .await?;
 
             let mut audio = wa::message::AudioMessage::default();
             audio.url = Some(upload.url);
@@ -201,13 +191,13 @@ impl Command for YtMp3 {
             audio.file_sha256 = Some(upload.file_sha256.to_vec());
             audio.file_length = Some(upload.file_length);
             audio.media_key_timestamp = Some(upload.media_key_timestamp);
-            audio.mimetype = Some(final_mime);
+            audio.mimetype = Some(final_mime.to_string());
             audio.ptt = Some(false);
 
             let mut message = wa::Message::default();
             message.audio_message = MessageField::some(audio);
 
-            ctx.reply_quoting(format!("*{}*\n{fmt_label} • {size_mb:.1} MB", resolved.title)).await?;
+            ctx.reply_quoting(format!("*{title}*\n{fmt_label} • {size_mb:.1} MB")).await?;
             ctx.send_message(message).await?;
             let _ = ctx.react("✅").await;
             Ok(())
