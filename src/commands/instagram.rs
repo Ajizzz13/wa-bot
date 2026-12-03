@@ -701,7 +701,7 @@ impl Command for Instagram {
                 let mut parent_key = wa::MessageKey::default();
                 parent_key.remote_jid = Some(ctx.info.source.chat.to_string());
                 parent_key.from_me = Some(true);
-                parent_key.id = Some(parent_res.message_id);
+                parent_key.id = Some(parent_res.message_id.to_string());
 
                 for (idx, item) in uploaded_items.into_iter().enumerate() {
                     let caption = if idx == 0 {
