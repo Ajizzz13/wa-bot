@@ -55,31 +55,65 @@ pub fn normalize_phone_number(raw: &str) -> Option<String> {
     Some(digits)
 }
 
-fn load_settings() -> (bool, bool, Vec<String>) {
-    if let Ok(content) = std::fs::read_to_string(SETTINGS_FILE) {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
-            let private_mode = val.get("private_mode").and_then(|v| v.as_bool()).unwrap_or(false);
-            let auto_update = val.get("auto_update").and_then(|v| v.as_bool()).unwrap_or(false);
-            let owners = val
-                .get("owners")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                        .collect()
-                })
-                .unwrap_or_default();
-            return (private_mode, auto_update, owners);
-        }
-    }
-    (false, false, Vec::new())
+struct BotSettings {
+    private_mode: bool,
+    auto_update: bool,
+    owners: Vec<String>,
+    group_mode: group_access::GroupMode,
+    group_whitelist: Vec<String>,
+    group_blacklist: Vec<String>,
 }
 
-fn save_settings(private_mode: bool, auto_update: bool, owners: &[String]) {
+impl Default for BotSettings {
+    fn default() -> Self {
+        Self {
+            private_mode: false,
+            auto_update: false,
+            owners: Vec::new(),
+            group_mode: group_access::GroupMode::All,
+            group_whitelist: Vec::new(),
+            group_blacklist: Vec::new(),
+        }
+    }
+}
+
+fn load_settings() -> BotSettings {
+    let mut st = BotSettings::default();
+    if let Ok(content) = std::fs::read_to_string(SETTINGS_FILE) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
+            st.private_mode = val.get("private_mode").and_then(|v| v.as_bool()).unwrap_or(false);
+            st.auto_update = val.get("auto_update").and_then(|v| v.as_bool()).unwrap_or(false);
+            let parse_list = |key: &str| -> Vec<String> {
+                val.get(key)
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            st.owners = parse_list("owners");
+            st.group_mode = val
+                .get("group_mode")
+                .and_then(|v| v.as_str())
+                .map(group_access::GroupMode::from_str_lossy)
+                .unwrap_or(group_access::GroupMode::All);
+            st.group_whitelist = parse_list("group_whitelist");
+            st.group_blacklist = parse_list("group_blacklist");
+        }
+    }
+    st
+}
+
+fn save_settings(st: &BotSettings) {
     let val = serde_json::json!({
-        "private_mode": private_mode,
-        "auto_update": auto_update,
-        "owners": owners,
+        "private_mode": st.private_mode,
+        "auto_update": st.auto_update,
+        "owners": st.owners,
+        "group_mode": st.group_mode.as_str(),
+        "group_whitelist": st.group_whitelist,
+        "group_blacklist": st.group_blacklist,
     });
     if let Ok(j) = serde_json::to_string_pretty(&val) {
         let _ = std::fs::write(SETTINGS_FILE, j);
@@ -95,19 +129,34 @@ pub struct BotContext {
     pub auto_update: Arc<AtomicBool>,
     pub bot_number: Option<String>,
     pub extra_owners: Arc<std::sync::RwLock<Vec<String>>>,
+    pub group_mode: Arc<std::sync::RwLock<group_access::GroupMode>>,
+    pub group_whitelist: Arc<std::sync::RwLock<Vec<String>>>,
+    pub group_blacklist: Arc<std::sync::RwLock<Vec<String>>>,
+    pub games: Arc<games::GameManager>,
     pub schedules: Arc<std::sync::RwLock<Vec<online::OnlineSchedule>>>,
     pub last_view_once: Arc<std::sync::RwLock<std::collections::HashMap<String, Arc<whatsapp_rust::prelude::wa::Message>>>>,
 }
 
 impl BotContext {
+    fn persist_settings(&self) {
+        let st = BotSettings {
+            private_mode: self.is_private_mode(),
+            auto_update: self.is_auto_update(),
+            owners: self.get_owners(),
+            group_mode: self.get_group_mode(),
+            group_whitelist: self.get_whitelist(),
+            group_blacklist: self.get_blacklist(),
+        };
+        save_settings(&st);
+    }
+
     pub fn is_private_mode(&self) -> bool {
         self.private_mode.load(Ordering::Relaxed)
     }
 
     pub fn set_private_mode(&self, enabled: bool) {
         self.private_mode.store(enabled, Ordering::Relaxed);
-        let owners = self.get_owners();
-        save_settings(enabled, self.is_auto_update(), &owners);
+        self.persist_settings();
     }
 
     pub fn is_auto_update(&self) -> bool {
@@ -116,8 +165,7 @@ impl BotContext {
 
     pub fn set_auto_update(&self, enabled: bool) {
         self.auto_update.store(enabled, Ordering::Relaxed);
-        let owners = self.get_owners();
-        save_settings(self.is_private_mode(), enabled, &owners);
+        self.persist_settings();
     }
 
     pub fn get_owners(&self) -> Vec<String> {
@@ -128,8 +176,8 @@ impl BotContext {
         if let Ok(mut g) = self.extra_owners.write() {
             if !g.contains(&num) {
                 g.push(num);
-                let owners = g.clone();
-                save_settings(self.is_private_mode(), self.is_auto_update(), &owners);
+                drop(g);
+                self.persist_settings();
                 return true;
             }
         }
@@ -141,12 +189,102 @@ impl BotContext {
             let initial_len = g.len();
             g.retain(|x| x != num);
             if g.len() != initial_len {
-                let owners = g.clone();
-                save_settings(self.is_private_mode(), self.is_auto_update(), &owners);
+                drop(g);
+                self.persist_settings();
                 return true;
             }
         }
         false
+    }
+
+    pub fn get_group_mode(&self) -> group_access::GroupMode {
+        self.group_mode.read().map(|g| *g).unwrap_or(group_access::GroupMode::All)
+    }
+
+    pub fn set_group_mode(&self, mode: group_access::GroupMode) {
+        if let Ok(mut g) = self.group_mode.write() {
+            *g = mode;
+        }
+        self.persist_settings();
+    }
+
+    pub fn get_whitelist(&self) -> Vec<String> {
+        self.group_whitelist.read().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    pub fn get_blacklist(&self) -> Vec<String> {
+        self.group_blacklist.read().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    pub fn allow_groups(&self, ids: &[String]) -> usize {
+        let mut added = 0;
+        if let Ok(mut wl) = self.group_whitelist.write() {
+            for id in ids {
+                if !wl.contains(id) {
+                    wl.push(id.clone());
+                    added += 1;
+                }
+            }
+        }
+        if let Ok(mut bl) = self.group_blacklist.write() {
+            bl.retain(|x| !ids.contains(x));
+        }
+        self.persist_settings();
+        added
+    }
+
+    pub fn unallow_groups(&self, ids: &[String]) -> usize {
+        let mut removed = 0;
+        if let Ok(mut wl) = self.group_whitelist.write() {
+            let before = wl.len();
+            wl.retain(|x| !ids.contains(x));
+            removed = before.saturating_sub(wl.len());
+        }
+        self.persist_settings();
+        removed
+    }
+
+    pub fn block_groups(&self, ids: &[String]) -> usize {
+        let mut added = 0;
+        if let Ok(mut bl) = self.group_blacklist.write() {
+            for id in ids {
+                if !bl.contains(id) {
+                    bl.push(id.clone());
+                    added += 1;
+                }
+            }
+        }
+        if let Ok(mut wl) = self.group_whitelist.write() {
+            wl.retain(|x| !ids.contains(x));
+        }
+        self.persist_settings();
+        added
+    }
+
+    pub fn unblock_groups(&self, ids: &[String]) -> usize {
+        let mut removed = 0;
+        if let Ok(mut bl) = self.group_blacklist.write() {
+            let before = bl.len();
+            bl.retain(|x| !ids.contains(x));
+            removed = before.saturating_sub(bl.len());
+        }
+        self.persist_settings();
+        removed
+    }
+
+    pub fn is_group_allowed(&self, chat_jid: &str) -> bool {
+        if let Ok(bl) = self.group_blacklist.read() {
+            if bl.iter().any(|g| g == chat_jid) {
+                return false;
+            }
+        }
+        if self.get_group_mode() == group_access::GroupMode::Whitelist {
+            if let Ok(wl) = self.group_whitelist.read() {
+                return wl.iter().any(|g| g == chat_jid);
+            }
+            return false;
+        }
+        true
     }
     pub fn store_view_once(&self, chat: String, msg: Arc<whatsapp_rust::prelude::wa::Message>) {
         if let Ok(mut g) = self.last_view_once.write() {
@@ -299,6 +437,30 @@ impl CommandRegistry {
             Box::new(rvo::Rvo),
             Box::new(hd::Hd),
             Box::new(autoupdate::AutoUpdate),
+            Box::new(group_access::GroupAccess),
+            Box::new(games::Family100),
+            Box::new(games::CakLontong),
+            Box::new(games::AsahOtak),
+            Box::new(games::SusunKata),
+            Box::new(games::SiapakahAku),
+            Box::new(games::TebakKata),
+            Box::new(games::TebakTebakan),
+            Box::new(games::LengkapiKalimat),
+            Box::new(games::TebakKimia),
+            Box::new(games::TebakGambar),
+            Box::new(games::TebakBendera),
+            Box::new(games::Bomb),
+            Box::new(games::Minesweeper),
+            Box::new(games::Hangman),
+            Box::new(games::Angka),
+            Box::new(games::Suit),
+            Box::new(games::Slot),
+            Box::new(games::Blackjack),
+            Box::new(games::Werewolf),
+            Box::new(games::Hint),
+            Box::new(games::Nyerah),
+            Box::new(games::TopLeaderboard),
+            Box::new(games::Poin),
         ];
 
         let meta = cmd_list
@@ -309,7 +471,7 @@ impl CommandRegistry {
             })
             .collect();
 
-        let (priv_mode, auto_update, owners) = load_settings();
+        let st = load_settings();
         let http: ureq::Agent = ureq::config::Config::builder()
             .timeout_global(Some(std::time::Duration::from_secs(60)))
             .build()
@@ -321,10 +483,14 @@ impl CommandRegistry {
                 commands: meta,
                 media_permits: Arc::new(Semaphore::new(2)),
                 http,
-                private_mode: Arc::new(AtomicBool::new(priv_mode)),
-                auto_update: Arc::new(AtomicBool::new(auto_update)),
+                private_mode: Arc::new(AtomicBool::new(st.private_mode)),
+                auto_update: Arc::new(AtomicBool::new(st.auto_update)),
                 bot_number,
-                extra_owners: Arc::new(std::sync::RwLock::new(owners)),
+                extra_owners: Arc::new(std::sync::RwLock::new(st.owners)),
+                group_mode: Arc::new(std::sync::RwLock::new(st.group_mode)),
+                group_whitelist: Arc::new(std::sync::RwLock::new(st.group_whitelist)),
+                group_blacklist: Arc::new(std::sync::RwLock::new(st.group_blacklist)),
+                games: Arc::new(games::GameManager::new()),
                 schedules: Arc::new(std::sync::RwLock::new(online::load_schedules())),
                 last_view_once: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
             },
@@ -338,13 +504,21 @@ impl CommandRegistry {
             None => return false,
         };
 
-        // WAJIB berawalan "/" agar tidak merespons chat random
-        if !text.starts_with('/') {
-            return false;
-        }
         let is_group = is_group_chat(&ctx.info.source.chat);
-        if is_group && self.bot_ctx.is_private_mode() && !is_owner(ctx, &self.bot_ctx).await {
-            return false;
+        let owner = is_owner(ctx, &self.bot_ctx).await;
+        if is_group && !owner {
+            if self.bot_ctx.is_private_mode() {
+                return false;
+            }
+            let chat_jid = ctx.info.source.chat.to_string();
+            if !self.bot_ctx.is_group_allowed(&chat_jid) {
+                return false;
+            }
+        }
+
+        // Jika bukan command "/", cek apakah merupakan jawaban / input game aktif
+        if !text.starts_with('/') {
+            return games::handle_game_input(ctx, &self.bot_ctx, text).await;
         }
 
 

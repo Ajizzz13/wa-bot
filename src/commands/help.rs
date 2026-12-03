@@ -64,7 +64,7 @@ impl Command for Help {
             let visible_total = if is_user_owner {
                 bot.commands.len()
             } else {
-                bot.commands.len().saturating_sub(4)
+                bot.commands.len().saturating_sub(5)
             };
 
             let owner_block = if is_user_owner {
@@ -73,6 +73,7 @@ impl Command for Help {
                  • `/online <id>` — Cek status FF\n\
                  • `/online watch <id> <interval>` — Jadwal cek FF\n\
                  • `/online watch list` / `stop` — Kelola jadwal\n\
+                 • `/gc allow|block|mode|list` — Whitelist/blacklist grup\n\
                  • `/private on|off` — Atur akses grup\n\
                  • `/owner add|del|list` — Kelola owner\n\
                  • `/autoupdate on|off` — Toggle auto-update\n\
@@ -101,13 +102,22 @@ impl Command for Help {
                  • `/brat <teks>` — Stiker teks Brat\n\
                  • `/hd [2x|4x]` — Upscale gambar HD\n\
                  • `/rvo` — Buka media 1x lihat\n\n\
+                 *GAMES*\n\
+                 ────────────────\n\
+                 • `/family100` • `/caklontong` • `/asahotak`\n\
+                 • `/susunkata` • `/siapakahaku` • `/tebakkata`\n\
+                 • `/tebaktebakan` • `/lengkapikalimat` • `/tebakkimia`\n\
+                 • `/tebakgambar` • `/tebakbendera`\n\
+                 • `/bomb` • `/minesweeper` • `/hangman` • `/angka`\n\
+                 • `/suit [@user]` • `/slot` • `/blackjack` • `/ww`\n\
+                 • `/hint` • `/nyerah` • `/top` • `/poin`\n\n\
                  *SYSTEM*\n\
                  ────────────────\n\
                  • `/ping` — Cek status & RAM\n\
                  • `/uptime` — Info waktu aktif\n\
                  • `/help` — Tampilkan menu\n\
                  {owner_block}\n\
-                 _Tips: Reply media dengan command, atau `/s atas | bawah` untuk meme._"
+                 _Tips: Ketik jawaban game langsung di chat tanpa garis miring._"
             );
 
             ctx.reply_quoting(menu).await?;
