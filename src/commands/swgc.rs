@@ -19,6 +19,7 @@ use super::{is_group_chat, is_owner, BotContext, BoxFut, Command, CommandResult}
 pub struct SwGc;
 
 const MAX_SW_VIDEO_BYTES: u64 = 60 * 1024 * 1024;
+const MAX_SW_VIDEO_SECS: u32 = 90;
 static SW_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 enum SwMedia<'a> {
@@ -224,7 +225,7 @@ fn probe_video_meta(path: &Path) -> (String, String, Option<u32>, Option<u32>, u
 /// Pastikan video 100% kompatibel dengan pemutar Status WhatsApp:
 /// - Codec H.264 (`yuv420p`) + AAC + `faststart` (jika sumber HEVC/H.265/10-bit/durasi >60s otomatis dikonversi)
 /// - Menghasilkan `jpeg_thumbnail`, `seconds`, `width`, dan `height` yang akurat.
-fn prepare_status_video(in_path: &Path, allow_full: bool) -> Result<PreparedStatusVideo, String> {
+fn prepare_status_video(in_path: &Path) -> Result<PreparedStatusVideo, String> {
     let seq = SW_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
     let tmp_dir = std::env::temp_dir();
@@ -234,7 +235,7 @@ fn prepare_status_video(in_path: &Path, allow_full: bool) -> Result<PreparedStat
     let (codec, pix_fmt, mut width, mut height, mut seconds) = probe_video_meta(in_path);
     let is_h264_compat = codec == "h264"
         && (pix_fmt.is_empty() || pix_fmt == "yuv420p")
-        && (allow_full || seconds <= 60);
+        && seconds <= MAX_SW_VIDEO_SECS;
 
     let final_path = if is_h264_compat {
         // Fast remux: tambahkan -movflags +faststart (~0.05 detik)
@@ -251,14 +252,13 @@ fn prepare_status_video(in_path: &Path, allow_full: bool) -> Result<PreparedStat
             in_path
         }
     } else {
-        // Transcode ke H.264 yuv420p + AAC + faststart (potong 60 detik kecuali --full)
-        let mut cmd = StdCommand::new("ffmpeg");
-        cmd.args(["-y", "-loglevel", "error", "-i"]).arg(in_path);
-        if !allow_full {
-            cmd.args(["-t", "60"]);
-        }
-        let ok = cmd
+        // Transcode ke H.264 yuv420p + AAC + faststart (maks 90 detik untuk Status WA)
+        let ok = StdCommand::new("ffmpeg")
+            .args(["-y", "-loglevel", "error", "-i"])
+            .arg(in_path)
             .args([
+                "-t",
+                "90",
                 "-c:v",
                 "libx264",
                 "-profile:v",
@@ -325,7 +325,7 @@ fn prepare_status_video(in_path: &Path, allow_full: bool) -> Result<PreparedStat
 
     Ok(PreparedStatusVideo {
         bytes,
-        seconds: seconds.clamp(1, 60),
+        seconds: seconds.clamp(1, MAX_SW_VIDEO_SECS),
         width,
         height,
         jpeg_thumbnail,
@@ -436,16 +436,7 @@ impl Command for SwGc {
                 return Ok(());
             }
 
-            let allow_full = args
-                .split_whitespace()
-                .any(|t| t.eq_ignore_ascii_case("--full") || t.eq_ignore_ascii_case("--notrim"));
-            let cleaned_args: String = args
-                .split_whitespace()
-                .filter(|t| !t.eq_ignore_ascii_case("--full") && !t.eq_ignore_ascii_case("--notrim"))
-                .collect::<Vec<_>>()
-                .join(" ");
-
-            let (before_dash, after_dash) = split_downloader_args(&cleaned_args);
+            let (before_dash, after_dash) = split_downloader_args(args);
 
             let (target_jid, text_arg) = match parse_target_and_text(ctx, before_dash) {
                 Ok(res) => res,
@@ -522,7 +513,7 @@ impl Command for SwGc {
                         };
 
                         let tmp_in = download_url_to_temp(&agent, &stream_url, ua, referer)?;
-                        let prepared = prepare_status_video(&tmp_in, allow_full);
+                        let prepared = prepare_status_video(&tmp_in);
                         let _ = std::fs::remove_file(&tmp_in);
                         Ok((prepared?, kind_label))
                     })
@@ -647,7 +638,7 @@ impl Command for SwGc {
                             .join(format!("wabot_sw_rep_{}_{seq}.mp4", std::process::id()));
                         std::fs::write(&tmp_in, &bytes)
                             .map_err(|e| format!("gagal menulis video sementara: {e}"))?;
-                        let res = prepare_status_video(&tmp_in, allow_full);
+                        let res = prepare_status_video(&tmp_in);
                         let _ = std::fs::remove_file(&tmp_in);
                         res
                     })
