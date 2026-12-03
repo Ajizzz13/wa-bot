@@ -104,13 +104,29 @@ impl Command for Help {
                  • `/rvo` — Buka media 1x lihat\n\n\
                  *GAMES*\n\
                  ────────────────\n\
-                 • `/family100` • `/caklontong` • `/asahotak`\n\
-                 • `/susunkata` • `/siapakahaku` • `/tebakkata`\n\
-                 • `/tebaktebakan` • `/lengkapikalimat` • `/tebakkimia`\n\
-                 • `/tebakgambar` • `/tebakbendera`\n\
-                 • `/bomb` • `/minesweeper` • `/hangman` • `/angka`\n\
-                 • `/suit [@user]` • `/slot` • `/blackjack` • `/ww`\n\
-                 • `/hint` • `/nyerah` • `/top` • `/poin`\n\n\
+                 • `/family100` — Kuis multi-jawaban\n\
+                 • `/caklontong` — Teka-teki Cak Lontong\n\
+                 • `/asahotak` — Kuis asah otak\n\
+                 • `/susunkata` — Susun huruf acak\n\
+                 • `/siapakahaku` — Tebak tokoh/benda\n\
+                 • `/tebakkata` — Tebak kata petunjuk\n\
+                 • `/tebaktebakan` — Tebak-tebakan santai\n\
+                 • `/lengkapikalimat` — Lengkapi peribahasa\n\
+                 • `/tebakkimia` — Tebak unsur kimia\n\
+                 • `/tebakgambar` — Kuis tebak gambar\n\
+                 • `/tebakbendera` — Tebak bendera negara\n\
+                 • `/bomb` — Buka kotak hindari bom\n\
+                 • `/minesweeper` — Minesweeper 5x5\n\
+                 • `/hangman` — Tebak kata per huruf\n\
+                 • `/angka` — Tebak angka 1-100\n\
+                 • `/suit [@user]` — Suit bot atau PvP\n\
+                 • `/slot` — Putar slot poin\n\
+                 • `/blackjack` — Kartu 21 lawan dealer\n\
+                 • `/ww` — Werewolf multi-pemain\n\
+                 • `/hint` — Petunjuk kuis aktif\n\
+                 • `/nyerah` — Akhiri game aktif\n\
+                 • `/top` — Leaderboard poin\n\
+                 • `/poin` — Cek poin kamu\n\n\
                  *SYSTEM*\n\
                  ────────────────\n\
                  • `/ping` — Cek status & RAM\n\
