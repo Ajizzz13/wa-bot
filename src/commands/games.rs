@@ -417,6 +417,10 @@ impl GameManager {
             .unwrap_or(0)
     }
 
+    fn has_session(&self, chat: &str) -> bool {
+        self.sessions.read().unwrap().contains_key(chat)
+    }
+
     fn cleanup_expired(&self, chat: &str) {
         if let Ok(mut map) = self.sessions.write() {
             if let Some(sess) = map.get(chat) {
@@ -1471,7 +1475,7 @@ impl Command for Family100 {
         Box::pin(async move {
             let chat = ctx.info.source.chat.to_string();
             bot.games.cleanup_expired(&chat);
-            if bot.games.sessions.read().unwrap().contains_key(&chat) {
+            if bot.games.has_session(&chat) {
                 ctx.reply_quoting("Masih ada game aktif di chat ini. Ketik `/nyerah` untuk akhiri.").await?;
                 return Ok(());
             }
@@ -1571,7 +1575,7 @@ impl Command for Bomb {
         Box::pin(async move {
             let chat = ctx.info.source.chat.to_string();
             bot.games.cleanup_expired(&chat);
-            if bot.games.sessions.read().unwrap().contains_key(&chat) {
+            if bot.games.has_session(&chat) {
                 ctx.reply_quoting("Masih ada game aktif di chat ini. Ketik `/nyerah` untuk akhiri.").await?;
                 return Ok(());
             }
@@ -1598,7 +1602,7 @@ impl Command for Minesweeper {
         Box::pin(async move {
             let chat = ctx.info.source.chat.to_string();
             bot.games.cleanup_expired(&chat);
-            if bot.games.sessions.read().unwrap().contains_key(&chat) {
+            if bot.games.has_session(&chat) {
                 ctx.reply_quoting("Masih ada game aktif di chat ini. Ketik `/nyerah` untuk akhiri.").await?;
                 return Ok(());
             }
@@ -1634,7 +1638,7 @@ impl Command for Hangman {
         Box::pin(async move {
             let chat = ctx.info.source.chat.to_string();
             bot.games.cleanup_expired(&chat);
-            if bot.games.sessions.read().unwrap().contains_key(&chat) {
+            if bot.games.has_session(&chat) {
                 ctx.reply_quoting("Masih ada game aktif di chat ini. Ketik `/nyerah` untuk akhiri.").await?;
                 return Ok(());
             }
@@ -1668,7 +1672,7 @@ impl Command for Angka {
         Box::pin(async move {
             let chat = ctx.info.source.chat.to_string();
             bot.games.cleanup_expired(&chat);
-            if bot.games.sessions.read().unwrap().contains_key(&chat) {
+            if bot.games.has_session(&chat) {
                 ctx.reply_quoting("Masih ada game aktif di chat ini. Ketik `/nyerah` untuk akhiri.").await?;
                 return Ok(());
             }
@@ -1815,7 +1819,7 @@ impl Command for Blackjack {
         Box::pin(async move {
             let chat = ctx.info.source.chat.to_string();
             bot.games.cleanup_expired(&chat);
-            if bot.games.sessions.read().unwrap().contains_key(&chat) {
+            if bot.games.has_session(&chat) {
                 ctx.reply_quoting("Masih ada game aktif di chat ini. Ketik `/nyerah` untuk akhiri.").await?;
                 return Ok(());
             }
@@ -1881,72 +1885,80 @@ impl Command for Werewolf {
 
             match sub.as_str() {
                 "create" | "buat" => {
-                    let mut wws = bot.games.ww_sessions.write().unwrap();
-                    if wws.contains_key(&chat) {
+                    let created = {
+                        let mut wws = bot.games.ww_sessions.write().unwrap();
+                        if wws.contains_key(&chat) {
+                            false
+                        } else {
+                            wws.insert(
+                                chat.clone(),
+                                WwSession {
+                                    chat,
+                                    host_id: pid.clone(),
+                                    phase: WwPhase::Lobby,
+                                    day: 0,
+                                    players: vec![WwPlayer {
+                                        id: pid,
+                                        name: pname.clone(),
+                                        role: WwRole::Villager,
+                                        alive: true,
+                                    }],
+                                    wolf_target: None,
+                                    guard_target: None,
+                                    seer_done: false,
+                                    votes: HashMap::new(),
+                                    expires_at: Instant::now() + Duration::from_secs(900),
+                                },
+                            );
+                            true
+                        }
+                    };
+                    if !created {
                         ctx.reply_quoting("Sudah ada lobby Werewolf di grup ini. Ketik `/ww join`.").await?;
                         return Ok(());
                     }
-                    wws.insert(
-                        chat.clone(),
-                        WwSession {
-                            chat,
-                            host_id: pid.clone(),
-                            phase: WwPhase::Lobby,
-                            day: 0,
-                            players: vec![WwPlayer {
-                                id: pid,
-                                name: pname.clone(),
-                                role: WwRole::Villager,
-                                alive: true,
-                            }],
-                            wolf_target: None,
-                            guard_target: None,
-                            seer_done: false,
-                            votes: HashMap::new(),
-                            expires_at: Instant::now() + Duration::from_secs(900),
-                        },
-                    );
                     ctx.reply_quoting(format!(
                         "*WEREWOLF LOBBY*\n────────────────\nHost : {pname}\nPemain : 1 (minimal 4 pemain)\n\nKetik `/ww join` untuk bergabung, lalu `/ww start`."
                     ))
                     .await?;
                 }
                 "join" | "masuk" => {
-                    let count = {
+                    let join_res: Result<usize, &'static str> = {
                         let mut wws = bot.games.ww_sessions.write().unwrap();
-                        let Some(s) = wws.get_mut(&chat) else {
-                            ctx.reply_quoting("Belum ada lobby. Ketik `/ww create` dulu.").await?;
-                            return Ok(());
-                        };
-                        if s.phase != WwPhase::Lobby {
-                            ctx.reply_quoting("Game sudah berjalan.").await?;
-                            return Ok(());
+                        if let Some(s) = wws.get_mut(&chat) {
+                            if s.phase != WwPhase::Lobby {
+                                Err("Game sudah berjalan.")
+                            } else if s.players.iter().any(|p| p.id == pid) {
+                                Err("Kamu sudah terdaftar di lobby.")
+                            } else {
+                                s.players.push(WwPlayer {
+                                    id: pid,
+                                    name: pname.clone(),
+                                    role: WwRole::Villager,
+                                    alive: true,
+                                });
+                                Ok(s.players.len())
+                            }
+                        } else {
+                            Err("Belum ada lobby. Ketik `/ww create` dulu.")
                         }
-                        if s.players.iter().any(|p| p.id == pid) {
-                            ctx.reply_quoting("Kamu sudah terdaftar di lobby.").await?;
-                            return Ok(());
-                        }
-                        s.players.push(WwPlayer {
-                            id: pid,
-                            name: pname.clone(),
-                            role: WwRole::Villager,
-                            alive: true,
-                        });
-                        s.players.len()
                     };
-                    ctx.reply_quoting(format!("{pname} bergabung. Total pemain : {count}.")).await?;
+                    match join_res {
+                        Ok(count) => {
+                            ctx.reply_quoting(format!("{pname} bergabung. Total pemain : {count}.")).await?;
+                        }
+                        Err(msg) => {
+                            ctx.reply_quoting(msg).await?;
+                        }
+                    }
                 }
                 "start" | "mulai" => {
-                    let started = {
+                    let start_res: Result<WwSession, String> = {
                         let mut wws = bot.games.ww_sessions.write().unwrap();
-                        let Some(s) = wws.get_mut(&chat) else {
-                            ctx.reply_quoting("Belum ada lobby Werewolf.").await?;
-                            return Ok(());
-                        };
-                        if s.players.len() < 4 {
-                            ctx.reply_quoting(format!("Minimal 4 pemain untuk mulai (saat ini {}).", s.players.len())).await?;
-                            return Ok(());
-                        }
+                        if let Some(s) = wws.get_mut(&chat) {
+                            if s.players.len() < 4 {
+                                Err(format!("Minimal 4 pemain untuk mulai (saat ini {}).", s.players.len()))
+                            } else {
                         let n = s.players.len();
                         let wolf_cnt = if n >= 7 { 2 } else { 1 };
                         let mut roles = Vec::with_capacity(n);
@@ -1967,9 +1979,20 @@ impl Command for Werewolf {
                             p.role = r;
                             p.alive = true;
                         }
-                        s.phase = WwPhase::Night;
-                        s.day = 1;
-                        s.clone()
+                                s.phase = WwPhase::Night;
+                                s.day = 1;
+                                Ok(s.clone())
+                            }
+                        } else {
+                            Err("Belum ada lobby Werewolf.".to_string())
+                        }
+                    };
+                    let started = match start_res {
+                        Ok(s) => s,
+                        Err(msg) => {
+                            ctx.reply_quoting(msg).await?;
+                            return Ok(());
+                        }
                     };
 
                     let roster = format_ww_roster(&started);
@@ -2008,10 +2031,7 @@ impl Command for Werewolf {
                     }
                     let outcome = {
                         let mut wws = bot.games.ww_sessions.write().unwrap();
-                        let Some(s) = wws.get_mut(&chat) else {
-                            ctx.reply_quoting("Tidak ada game Werewolf aktif.").await?;
-                            return Ok(());
-                        };
+                        if let Some(s) = wws.get_mut(&chat) {
                         if s.phase != WwPhase::DayVote {
                             VoteOutcome::Err("Saat ini bukan fase voting siang.".to_string())
                         } else if !s.players.iter().any(|p| p.id == pid && p.alive) {
@@ -2043,6 +2063,9 @@ impl Command for Werewolf {
                             } else {
                                 VoteOutcome::Waiting(s.votes.len(), alive_cnt)
                             }
+                        }
+                        } else {
+                            VoteOutcome::Err("Tidak ada game Werewolf aktif.".to_string())
                         }
                     };
                     match outcome {
