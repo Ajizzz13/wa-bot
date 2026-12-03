@@ -640,6 +640,192 @@ pub async fn run_auto_updater(
     }
 }
 
+fn extended_path() -> String {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
+    let current = std::env::var("PATH").unwrap_or_default();
+    if current.is_empty() {
+        format!("{home}/.local/bin:/usr/local/bin:/usr/bin:/bin")
+    } else {
+        format!("{home}/.local/bin:/usr/local/bin:{current}")
+    }
+}
+
+fn find_opentunnel_bin() -> Option<PathBuf> {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
+    let candidates = [
+        PathBuf::from(format!("{home}/.local/bin/opentunnel")),
+        PathBuf::from("/usr/local/bin/opentunnel"),
+        PathBuf::from("/usr/bin/opentunnel"),
+    ];
+    for path in candidates {
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in path_var.split(':') {
+            if dir.is_empty() {
+                continue;
+            }
+            let p = PathBuf::from(dir).join("opentunnel");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for nc in chars.by_ref() {
+                    if nc.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn find_host_in_line(line: &str) -> Option<String> {
+    for raw_tok in line.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '/' | '"' | '\'' | ',' | '(' | ')' | '[' | ']' | ':' | '@' | ';' | '<' | '>'
+            )
+    }) {
+        let tok = raw_tok.trim_matches(|c: char| c == '.' || c == '-').to_ascii_lowercase();
+        if tok.len() > ".opentunnel.xyz".len()
+            && tok.ends_with(".opentunnel.xyz")
+            && tok
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+        {
+            return Some(tok);
+        }
+    }
+    None
+}
+
+fn extract_opentunnel_host(raw: &str, target_port: Option<u16>) -> Option<String> {
+    let cleaned = strip_ansi(raw);
+    if let Some(port) = target_port {
+        let needle = format!(":{port}");
+        for line in cleaned.lines() {
+            if line.contains(&needle) {
+                if let Some(host) = find_host_in_line(line) {
+                    return Some(host);
+                }
+            }
+        }
+    }
+    for line in cleaned.lines() {
+        if let Some(host) = find_host_in_line(line) {
+            return Some(host);
+        }
+    }
+    None
+}
+
+async fn ensure_opentunnel_cli() -> Result<PathBuf, String> {
+    if let Some(bin) = find_opentunnel_bin() {
+        return Ok(bin);
+    }
+
+    let path_env = extended_path();
+    let out = tokio::process::Command::new("sh")
+        .args(["-c", "curl -fsSL https://opentunnel.xyz/install | sh"])
+        .env("PATH", &path_env)
+        .output()
+        .await
+        .map_err(|e| format!("gagal menjalankan installer OpenTunnel: {e}"))?;
+
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            "instalasi OpenTunnel gagal".to_string()
+        } else {
+            err
+        });
+    }
+
+    find_opentunnel_bin()
+        .ok_or_else(|| "binary opentunnel tidak ditemukan setelah instalasi".to_string())
+}
+
+async fn provision_opentunnel_url(port: u16) -> Result<String, String> {
+    let bin = ensure_opentunnel_cli().await?;
+    let path_env = extended_path();
+
+    if let Ok(list_out) = tokio::process::Command::new(&bin)
+        .args(["route", "list"])
+        .env("PATH", &path_env)
+        .output()
+        .await
+    {
+        if list_out.status.success() {
+            let combined = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&list_out.stdout),
+                String::from_utf8_lossy(&list_out.stderr)
+            );
+            if let Some(host) = extract_opentunnel_host(&combined, Some(port)) {
+                return Ok(format!("https://{host}"));
+            }
+        }
+    }
+
+    let target = format!("127.0.0.1:{port}");
+    let add_out = tokio::process::Command::new(&bin)
+        .args(["route", "add", &target, "--name", "@"])
+        .env("PATH", &path_env)
+        .output()
+        .await
+        .map_err(|e| format!("gagal menjalankan opentunnel route add: {e}"))?;
+
+    let combined_add = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&add_out.stdout),
+        String::from_utf8_lossy(&add_out.stderr)
+    );
+    if let Some(host) = extract_opentunnel_host(&combined_add, None) {
+        return Ok(format!("https://{host}"));
+    }
+
+    if let Ok(list_out) = tokio::process::Command::new(&bin)
+        .args(["route", "list"])
+        .env("PATH", &path_env)
+        .output()
+        .await
+    {
+        let combined_list = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&list_out.stdout),
+            String::from_utf8_lossy(&list_out.stderr)
+        );
+        if let Some(host) = extract_opentunnel_host(&combined_list, Some(port)) {
+            return Ok(format!("https://{host}"));
+        }
+    }
+
+    let detail = strip_ansi(&combined_add).trim().to_string();
+    if detail.is_empty() {
+        Err("hostname OpenTunnel tidak muncul dari output CLI".to_string())
+    } else {
+        Err(format!("gagal mendapatkan domain OpenTunnel: {detail}"))
+    }
+}
+
 async fn sync_github_secrets(url: Option<&str>, secret: &str) -> Result<(), String> {
     let mut pairs: Vec<(&str, String)> = vec![("UPDATE_WEBHOOK_SECRET", secret.to_string())];
     if let Some(u) = url {
@@ -705,17 +891,55 @@ impl Command for AutoUpdate {
                 "on" | "aktif" | "1" | "enable" => {
                     bot.set_auto_update(true);
                     let port = webhook_port();
-                    let url_info = match bot.get_webhook_url() {
-                        Some(u) => format!("Webhook : `{u}`"),
-                        None => format!("Webhook : Lokal `127.0.0.1:{port}`"),
-                    };
-                    ctx.reply_quoting(format!(
-                        "*AUTO UPDATE AKTIF*\n\
-                         ────────────────\n\
-                         {url_info}\n\
-                         Cadangan : Polling ETag tiap 10 menit"
-                    ))
-                    .await?;
+                    let secret = bot.get_webhook_secret();
+
+                    if let Some(existing) = bot.get_webhook_url() {
+                        let sync_note = match sync_github_secrets(Some(&existing), &secret).await {
+                            Ok(()) => "Sinkron GitHub Secrets : Berhasil".to_string(),
+                            Err(e) => format!("Sinkron GitHub Secrets : Gagal - {e}"),
+                        };
+                        ctx.reply_quoting(format!(
+                            "*AUTO UPDATE AKTIF*\n\
+                             ────────────────\n\
+                             Webhook : `{existing}`\n\
+                             {sync_note}\n\
+                             Cadangan : Polling ETag tiap 10 menit"
+                        ))
+                        .await?;
+                        return Ok(());
+                    }
+
+                    let _ = ctx.react("⏳").await;
+                    match provision_opentunnel_url(port).await {
+                        Ok(url) => {
+                            bot.set_webhook_url(Some(url.clone()));
+                            let sync_note = match sync_github_secrets(Some(&url), &secret).await {
+                                Ok(()) => "Sinkron GitHub Secrets : Berhasil".to_string(),
+                                Err(e) => format!("Sinkron GitHub Secrets : Gagal - {e}"),
+                            };
+                            let _ = ctx.react("✅").await;
+                            ctx.reply_quoting(format!(
+                                "*AUTO UPDATE AKTIF*\n\
+                                 ────────────────\n\
+                                 Webhook : `{url}`\n\
+                                 {sync_note}\n\
+                                 Cadangan : Polling ETag tiap 10 menit"
+                            ))
+                            .await?;
+                        }
+                        Err(e) => {
+                            let _ = ctx.react("⚠️").await;
+                            ctx.reply_quoting(format!(
+                                "*AUTO UPDATE AKTIF*\n\
+                                 ────────────────\n\
+                                 Listener : `127.0.0.1:{port}`\n\
+                                 Auto OpenTunnel : Gagal - {e}\n\
+                                 Cadangan : Polling ETag tiap 10 menit\n\n\
+                                 _Coba ulang dengan `/update webhook auto` atau isi manual `/update webhook <url>`._"
+                            ))
+                            .await?;
+                        }
+                    }
                 }
                 "off" | "mati" | "0" | "disable" => {
                     bot.set_auto_update(false);
@@ -756,10 +980,10 @@ impl Command for AutoUpdate {
                              Listener : `127.0.0.1:{port}`\n\
                              URL Tunnel : `{current_url}`\n\
                              Secret : `{secret}`\n\n\
-                             *Cara Pakai OpenTunnel:*\n\
-                             1. Jalankan tunnel ke port `{port}`\n\
-                             2. Kirim `/update webhook https://<domain-tunnel>`\n\
-                             3. Atur `/autoupdate on`"
+                             *Perintah:*\n\
+                             • `/update webhook auto` — Generate domain OpenTunnel otomatis\n\
+                             • `/update webhook <url>` — Set domain tunnel manual\n\
+                             • `/update webhook off` — Hapus URL webhook"
                         );
                         ctx.reply_quoting(text).await?;
                         return Ok(());
@@ -772,10 +996,47 @@ impl Command for AutoUpdate {
                         return Ok(());
                     }
 
+                    if lower_rest == "auto"
+                        || lower_rest == "generate"
+                        || lower_rest == "gen"
+                        || lower_rest == "opentunnel"
+                    {
+                        let _ = ctx.react("⏳").await;
+                        match provision_opentunnel_url(port).await {
+                            Ok(url) => {
+                                bot.set_webhook_url(Some(url.clone()));
+                                let sync_msg = match sync_github_secrets(Some(&url), &secret).await {
+                                    Ok(()) => "GitHub Secrets `UPDATE_WEBHOOK_URL` & `UPDATE_WEBHOOK_SECRET` otomatis tersinkron.".to_string(),
+                                    Err(e) => format!(
+                                        "Tersimpan lokal, tapi sinkron `gh` gagal: {e}\n\n\
+                                         Set manual di GitHub Secrets:\n\
+                                         • `UPDATE_WEBHOOK_URL` = `{url}`\n\
+                                         • `UPDATE_WEBHOOK_SECRET` = `{secret}`"
+                                    ),
+                                };
+                                let _ = ctx.react("✅").await;
+                                ctx.reply_quoting(format!(
+                                    "*WEBHOOK OPENTUNNEL AKTIF*\n\
+                                     ────────────────\n\
+                                     Target : `127.0.0.1:{port}`\n\
+                                     URL : `{url}`\n\
+                                     {sync_msg}"
+                                ))
+                                .await?;
+                            }
+                            Err(e) => {
+                                let _ = ctx.react("❌").await;
+                                ctx.reply_quoting(format!("Gagal auto-generate OpenTunnel: {e}"))
+                                    .await?;
+                            }
+                        }
+                        return Ok(());
+                    }
+
                     let clean_url = rest.trim().trim_end_matches('/').to_string();
                     if !clean_url.starts_with("http://") && !clean_url.starts_with("https://") {
                         ctx.reply_quoting(
-                            "URL harus diawali `https://` atau `http://`.\nContoh: `/update webhook https://<domain-tunnel>`",
+                            "URL harus diawali `https://` atau `http://`.\nGunakan `/update webhook auto` untuk generate otomatis.",
                         )
                         .await?;
                         return Ok(());
@@ -885,9 +1146,10 @@ impl Command for AutoUpdate {
                          Status : {status}\n\
                          Versi : `{}`\n\
                          Webhook : `{url_str}`\n\n\
-                         • `/autoupdate on` — Aktifkan auto-update\n\
+                         • `/autoupdate on` — Aktifkan + auto OpenTunnel\n\
                          • `/autoupdate off` — Matikan auto-update\n\
-                         • `/update webhook <url>` — Set URL OpenTunnel\n\
+                         • `/update webhook auto` — Generate domain OpenTunnel\n\
+                         • `/update webhook <url>` — Set URL tunnel manual\n\
                          • `/update rotate` — Ganti secret webhook\n\
                          • `/update now` — Cek & update sekarang\n\
                          • `/update force` — Paksa pasang ulang latest",
@@ -933,5 +1195,20 @@ mod tests {
         assert!(constant_time_eq(b"secret123", b"secret123"));
         assert!(!constant_time_eq(b"secret123", b"secret124"));
         assert!(!constant_time_eq(b"secret123", b"secret12"));
+    }
+
+    #[test]
+    fn extracts_opentunnel_host_for_target_port() {
+        let output = "\
+            127.0.0.1:8080 -> \x1b[32malpha-node.opentunnel.xyz\x1b[0m\n\
+            127.0.0.1:9876 -> \x1b[32mbot-hook-99.opentunnel.xyz\x1b[0m\n";
+        assert_eq!(
+            extract_opentunnel_host(output, Some(9876)).as_deref(),
+            Some("bot-hook-99.opentunnel.xyz")
+        );
+        assert_eq!(
+            extract_opentunnel_host("Route created: fresh-123.opentunnel.xyz", None).as_deref(),
+            Some("fresh-123.opentunnel.xyz")
+        );
     }
 }
