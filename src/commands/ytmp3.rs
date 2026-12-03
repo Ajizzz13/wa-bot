@@ -1,4 +1,6 @@
-use std::io::{BufWriter, Read, Write};
+use std::fs::File;
+use std::io::{BufReader, BufWriter, Cursor, Read, Write};
+use std::path::Path;
 use std::process::Command as StdCommand;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -13,10 +15,104 @@ pub struct YtMp3;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Unduh stream Android MP4 langsung ke file sementara (hemat RAM),
-/// lalu ekstrak track audionya menjadi MP3 murni 128 kbps via ffmpeg
-/// (fallback ke stream-copy M4A jika encoder libmp3lame tidak tersedia).
-fn download_and_extract_mp3(
+/// Ekstrak track audio AAC dari file MP4 menjadi M4A murni secara pure-Rust
+/// (tanpa re-encode dan tanpa bergantung pada ffmpeg di OS).
+fn remux_mp4_audio_pure_rust(src_path: &Path) -> Result<Vec<u8>, String> {
+    let src_file = File::open(src_path).map_err(|e| format!("gagal membuka MP4: {e}"))?;
+    let size = src_file
+        .metadata()
+        .map_err(|e| format!("gagal membaca metadata MP4: {e}"))?
+        .len();
+    let reader = BufReader::with_capacity(64 * 1024, src_file);
+
+    let mut mp4_reader =
+        mp4::Mp4Reader::read_header(reader, size).map_err(|e| format!("gagal parse MP4: {e}"))?;
+
+    // Cari track audio AAC
+    let (src_track_id, track_conf) = {
+        let mut found = None;
+        for (&tid, track) in mp4_reader.tracks() {
+            if matches!(track.track_type(), Ok(mp4::TrackType::Audio))
+                && matches!(track.media_type(), Ok(mp4::MediaType::AAC))
+            {
+                let media_conf = mp4::MediaConfig::AacConfig(mp4::AacConfig {
+                    bitrate: track.bitrate(),
+                    profile: track
+                        .audio_profile()
+                        .map_err(|e| format!("audio profile error: {e}"))?,
+                    freq_index: track
+                        .sample_freq_index()
+                        .map_err(|e| format!("sample freq error: {e}"))?,
+                    chan_conf: track
+                        .channel_config()
+                        .map_err(|e| format!("channel config error: {e}"))?,
+                });
+                let conf = mp4::TrackConfig {
+                    track_type: mp4::TrackType::Audio,
+                    timescale: track.timescale(),
+                    language: track.language().to_string(),
+                    media_conf,
+                };
+                found = Some((tid, conf));
+                break;
+            }
+        }
+        found.ok_or_else(|| "track audio AAC tidak ditemukan di MP4".to_string())?
+    };
+
+    let out_buf: Vec<u8> = Vec::with_capacity((size / 3).min(8 * 1024 * 1024) as usize);
+    let cursor = Cursor::new(out_buf);
+
+    let mut mp4_writer = mp4::Mp4Writer::write_start(
+        cursor,
+        &mp4::Mp4Config {
+            major_brand: str::parse("M4A ").unwrap_or(*mp4_reader.major_brand()),
+            minor_version: mp4_reader.minor_version(),
+            compatible_brands: vec![
+                mp4::FourCC::from(*b"M4A "),
+                mp4::FourCC::from(*b"isom"),
+                mp4::FourCC::from(*b"mp42"),
+            ],
+            timescale: mp4_reader.timescale(),
+        },
+    )
+    .map_err(|e| format!("gagal inisialisasi M4A writer: {e}"))?;
+
+    mp4_writer
+        .add_track(&track_conf)
+        .map_err(|e| format!("gagal menambah track audio: {e}"))?;
+
+    let sample_count = mp4_reader
+        .sample_count(src_track_id)
+        .map_err(|e| format!("gagal membaca jumlah sample: {e}"))?;
+
+    for sample_idx in 0..sample_count {
+        let sample_id = sample_idx + 1;
+        if let Some(sample) = mp4_reader
+            .read_sample(src_track_id, sample_id)
+            .map_err(|e| format!("gagal membaca sample #{sample_id}: {e}"))?
+        {
+            // Track tunggal di writer selalu memiliki track_id = 1
+            mp4_writer
+                .write_sample(1, &sample)
+                .map_err(|e| format!("gagal menulis sample #{sample_id}: {e}"))?;
+        }
+    }
+
+    mp4_writer
+        .write_end()
+        .map_err(|e| format!("gagal menutup M4A: {e}"))?;
+
+    let bytes = mp4_writer.into_writer().into_inner();
+    if bytes.is_empty() {
+        return Err("hasil remux M4A kosong".to_string());
+    }
+    Ok(bytes)
+}
+
+/// Unduh stream Android MP4 ke file sementara (64 KB buffer), lalu remux ke M4A pure-Rust (~20-50 ms).
+/// Jika pure-Rust gagal pada container tak biasa, fallback otomatis ke ffmpeg (-vn -c:a copy).
+fn download_and_extract_m4a(
     agent: &ureq::Agent,
     stream_url: &str,
     user_agent: &str,
@@ -25,8 +121,6 @@ fn download_and_extract_mp3(
     let pid = std::process::id();
     let tmp_dir = std::env::temp_dir();
     let in_path = tmp_dir.join(format!("wabot_yt_{pid}_{seq}.mp4"));
-    let out_mp3 = tmp_dir.join(format!("wabot_yt_{pid}_{seq}.mp3"));
-    let out_m4a = tmp_dir.join(format!("wabot_yt_{pid}_{seq}.m4a"));
 
     let mut resp = agent
         .get(stream_url)
@@ -36,7 +130,7 @@ fn download_and_extract_mp3(
 
     let mut total_bytes: u64 = 0;
     {
-        let file = std::fs::File::create(&in_path)
+        let file = File::create(&in_path)
             .map_err(|e| format!("gagal membuat file sementara: {e}"))?;
         let mut writer = BufWriter::with_capacity(64 * 1024, file);
         let mut reader = resp.body_mut().as_reader().take(MAX_VIDEO_BYTES + 1);
@@ -67,25 +161,19 @@ fn download_and_extract_mp3(
         return Err("stream audio kosong".to_string());
     }
 
-    // 1. Konversi ke MP3 murni (128 kbps)
-    let mp3_ok = StdCommand::new("ffmpeg")
-        .args(["-y", "-loglevel", "error", "-i"])
-        .arg(&in_path)
-        .args(["-vn", "-c:a", "libmp3lame", "-b:a", "128k"])
-        .arg(&out_mp3)
-        .status()
-        .is_ok_and(|s| s.success());
-
-    if mp3_ok {
-        let bytes = std::fs::read(&out_mp3).ok().filter(|b| !b.is_empty());
-        let _ = std::fs::remove_file(&in_path);
-        let _ = std::fs::remove_file(&out_mp3);
-        if let Some(b) = bytes {
-            return Ok((b, "audio/mpeg", "MP3"));
+    // 1. Jalur utama: pure-Rust MP4 -> M4A remux (tanpa ffmpeg, ~20-50 ms)
+    match remux_mp4_audio_pure_rust(&in_path) {
+        Ok(m4a_bytes) => {
+            let _ = std::fs::remove_file(&in_path);
+            return Ok((m4a_bytes, "audio/mp4", "M4A"));
+        }
+        Err(e) => {
+            eprintln!("[ytmp3] pure-rust remux fallback ke ffmpeg: {e}");
         }
     }
 
-    // 2. Fallback cepat: stream-copy AAC audio-only (-vn -c:a copy) tanpa re-encode
+    // 2. Fallback opsional: ffmpeg stream-copy AAC (-vn -c:a copy)
+    let out_m4a = tmp_dir.join(format!("wabot_yt_{pid}_{seq}.m4a"));
     let m4a_ok = StdCommand::new("ffmpeg")
         .args(["-y", "-loglevel", "error", "-i"])
         .arg(&in_path)
@@ -94,21 +182,17 @@ fn download_and_extract_mp3(
         .status()
         .is_ok_and(|s| s.success());
 
-    let _ = std::fs::remove_file(&out_mp3);
+    let _ = std::fs::remove_file(&in_path);
     if m4a_ok {
         let bytes = std::fs::read(&out_m4a).ok().filter(|b| !b.is_empty());
-        let _ = std::fs::remove_file(&in_path);
         let _ = std::fs::remove_file(&out_m4a);
         if let Some(b) = bytes {
             return Ok((b, "audio/mp4", "M4A"));
         }
     }
-
-    // 3. Fallback terakhir jika ffmpeg tidak terpasang sama sekali
     let _ = std::fs::remove_file(&out_m4a);
-    let raw = std::fs::read(&in_path).map_err(|e| format!("gagal membaca file: {e}"))?;
-    let _ = std::fs::remove_file(&in_path);
-    Ok((raw, "audio/mp4", "M4A"))
+
+    Err("gagal mengekstrak audio dari stream YouTube".to_string())
 }
 
 impl Command for YtMp3 {
@@ -121,7 +205,7 @@ impl Command for YtMp3 {
     }
 
     fn description(&self) -> &'static str {
-        "Download audio YouTube MP3"
+        "Download audio YouTube M4A"
     }
 
     fn execute<'a>(
@@ -160,7 +244,7 @@ impl Command for YtMp3 {
                 move || -> Result<_, String> {
                     let resolved = resolve_video_stream(&agent, &vid_owned)?;
                     let (bytes, mime, label) =
-                        download_and_extract_mp3(&agent, &resolved.url, resolved.user_agent)?;
+                        download_and_extract_m4a(&agent, &resolved.url, resolved.user_agent)?;
                     Ok((resolved.title, bytes, mime, label))
                 },
             )
