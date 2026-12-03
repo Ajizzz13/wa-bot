@@ -780,7 +780,7 @@ async fn provision_opentunnel_url(port: u16) -> Result<String, String> {
                 String::from_utf8_lossy(&list_out.stderr)
             );
             if let Some(host) = extract_opentunnel_host(&combined, Some(port)) {
-                return Ok(format!("https://{host}"));
+                return Ok(format!("http://{host}"));
             }
         }
     }
@@ -799,7 +799,7 @@ async fn provision_opentunnel_url(port: u16) -> Result<String, String> {
         String::from_utf8_lossy(&add_out.stderr)
     );
     if let Some(host) = extract_opentunnel_host(&combined_add, None) {
-        return Ok(format!("https://{host}"));
+        return Ok(format!("http://{host}"));
     }
 
     if let Ok(list_out) = tokio::process::Command::new(&bin)
@@ -814,7 +814,7 @@ async fn provision_opentunnel_url(port: u16) -> Result<String, String> {
             String::from_utf8_lossy(&list_out.stderr)
         );
         if let Some(host) = extract_opentunnel_host(&combined_list, Some(port)) {
-            return Ok(format!("https://{host}"));
+            return Ok(format!("http://{host}"));
         }
     }
 
