@@ -689,13 +689,10 @@ async fn start_text_quiz(
     let chat = ctx.info.source.chat.to_string();
     bot.games.cleanup_expired(&chat);
 
-    {
-        let map = bot.games.sessions.read().unwrap();
-        if map.contains_key(&chat) {
-            ctx.reply_quoting("Masih ada game aktif di chat ini. Ketik `/nyerah` untuk mengakhirinya.")
-                .await?;
-            return Ok(());
-        }
+    if bot.games.has_session(&chat) {
+        ctx.reply_quoting("Masih ada game aktif di chat ini. Ketik `/nyerah` untuk mengakhirinya.")
+            .await?;
+        return Ok(());
     }
 
     let extra_line = match (&item.extra, extra_label) {
@@ -736,13 +733,10 @@ async fn start_image_quiz(
     let chat = ctx.info.source.chat.to_string();
     bot.games.cleanup_expired(&chat);
 
-    {
-        let map = bot.games.sessions.read().unwrap();
-        if map.contains_key(&chat) {
-            ctx.reply_quoting("Masih ada game aktif di chat ini. Ketik `/nyerah` untuk mengakhirinya.")
-                .await?;
-            return Ok(());
-        }
+    if bot.games.has_session(&chat) {
+        ctx.reply_quoting("Masih ada game aktif di chat ini. Ketik `/nyerah` untuk mengakhirinya.")
+            .await?;
+        return Ok(());
     }
 
     let _ = ctx.react("⏳").await;
