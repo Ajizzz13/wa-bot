@@ -73,7 +73,9 @@ impl Command for Help {
                  • `/online <id>` — Cek status FF\n\
                  • `/online watch <id> <interval>` — Jadwal cek FF\n\
                  • `/online watch list` / `stop` — Kelola jadwal\n\
-                 • `/gc allow|block|mode|list` — Whitelist/blacklist grup\n\
+                 • `/gc mode all|whitelist|blacklist` — Mode akses grup\n\
+                 • `/gc allow|block [id]` — Atur daftar grup\n\
+                 • `/gc list [allow|block]` — Daftar grup bot\n\
                  • `/private on|off` — Atur akses grup\n\
                  • `/owner add|del|list` — Kelola owner\n\
                  • `/autoupdate on|off` — Toggle auto-update\n\

@@ -275,18 +275,19 @@ impl BotContext {
     }
 
     pub fn is_group_allowed(&self, chat_jid: &str) -> bool {
-        if let Ok(bl) = self.group_blacklist.read() {
-            if bl.iter().any(|g| g == chat_jid) {
-                return false;
-            }
+        match self.get_group_mode() {
+            group_access::GroupMode::All => true,
+            group_access::GroupMode::Whitelist => self
+                .group_whitelist
+                .read()
+                .map(|wl| wl.iter().any(|g| g == chat_jid))
+                .unwrap_or(false),
+            group_access::GroupMode::Blacklist => self
+                .group_blacklist
+                .read()
+                .map(|bl| !bl.iter().any(|g| g == chat_jid))
+                .unwrap_or(true),
         }
-        if self.get_group_mode() == group_access::GroupMode::Whitelist {
-            if let Ok(wl) = self.group_whitelist.read() {
-                return wl.iter().any(|g| g == chat_jid);
-            }
-            return false;
-        }
-        true
     }
     pub fn store_view_once(&self, chat: String, msg: Arc<whatsapp_rust::prelude::wa::Message>) {
         if let Ok(mut g) = self.last_view_once.write() {
