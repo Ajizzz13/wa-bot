@@ -1,4 +1,9 @@
+use std::fs::File;
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::path::Path;
+use std::process::Command as StdCommand;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use whatsapp_rust::bot::MessageContext;
 use whatsapp_rust::download::DownloadLimits;
@@ -14,6 +19,7 @@ use super::{is_group_chat, is_owner, BotContext, BoxFut, Command, CommandResult}
 pub struct SwGc;
 
 const MAX_SW_VIDEO_BYTES: u64 = 60 * 1024 * 1024;
+static SW_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 enum SwMedia<'a> {
     Image(&'a wa::message::ImageMessage),
@@ -26,6 +32,14 @@ struct DownloaderSpec {
     platform: String,
     url: String,
     caption: Option<String>,
+}
+
+struct PreparedStatusVideo {
+    bytes: Vec<u8>,
+    seconds: u32,
+    width: Option<u32>,
+    height: Option<u32>,
+    jpeg_thumbnail: Option<Vec<u8>>,
 }
 
 fn extract_sw_media(msg: &wa::Message) -> Option<SwMedia<'_>> {
@@ -61,7 +75,6 @@ fn extract_sw_media(msg: &wa::Message) -> Option<SwMedia<'_>> {
     None
 }
 
-/// Parse pola `-- <platform> <url> [caption]` dari bagian teks setelah `--`.
 fn parse_downloader_spec(after_dash: &str) -> Result<DownloaderSpec, &'static str> {
     let s = after_dash.trim();
     let Some((plat_raw, rest)) = s.split_once(char::is_whitespace) else {
@@ -92,7 +105,6 @@ fn parse_downloader_spec(after_dash: &str) -> Result<DownloaderSpec, &'static st
     })
 }
 
-/// Pisahkan argumen sebelum `--` (untuk target grup / teks biasa) dan setelah `--` (mode downloader).
 fn split_downloader_args(args: &str) -> (&str, Option<&str>) {
     if let Some(rest) = args.trim_start().strip_prefix("-- ") {
         return ("", Some(rest));
@@ -103,7 +115,6 @@ fn split_downloader_args(args: &str) -> (&str, Option<&str>) {
     (args.trim(), None)
 }
 
-/// Parse target grup + sisa teks/caption.
 fn parse_target_and_text(ctx: &MessageContext, before: &str) -> Result<(Jid, String), &'static str> {
     let trimmed = before.trim();
     if let Some((first, rest)) = trimmed.split_once(' ') {
@@ -134,6 +145,268 @@ fn wrap_group_status(inner: wa::Message) -> wa::Message {
     let mut outer = wa::Message::default();
     outer.group_status_message_v2 = MessageField::some(fp);
     outer
+}
+
+/// Baca metadata video (codec, pix_fmt, width, height, duration) via ffprobe,
+/// atau fallback pure-Rust via crate `mp4`.
+fn probe_video_meta(path: &Path) -> (String, String, Option<u32>, Option<u32>, u32) {
+    if let Ok(out) = StdCommand::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=codec_name,pix_fmt,width,height:format=duration",
+            "-of",
+            "default=noprint_wrappers=1",
+        ])
+        .arg(path)
+        .output()
+    {
+        if out.status.success() {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            let mut codec = String::new();
+            let mut pix_fmt = String::new();
+            let mut width = None;
+            let mut height = None;
+            let mut duration = 0u32;
+            for line in txt.lines() {
+                if let Some((k, v)) = line.split_once('=') {
+                    match k.trim() {
+                        "codec_name" => codec = v.trim().to_lowercase(),
+                        "pix_fmt" => pix_fmt = v.trim().to_lowercase(),
+                        "width" => width = v.trim().parse::<u32>().ok(),
+                        "height" => height = v.trim().parse::<u32>().ok(),
+                        "duration" => {
+                            if let Ok(d) = v.trim().parse::<f64>() {
+                                duration = d.round().max(1.0) as u32;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if duration > 0 || !codec.is_empty() {
+                return (codec, pix_fmt, width, height, duration.max(1));
+            }
+        }
+    }
+
+    // Fallback pure-Rust pakai crate `mp4`
+    if let Ok(file) = File::open(path) {
+        if let Ok(meta) = file.metadata() {
+            if let Ok(reader) = mp4::Mp4Reader::read_header(BufReader::new(file), meta.len()) {
+                let dur = reader.duration().as_secs().max(1) as u32;
+                let mut w = None;
+                let mut h = None;
+                let mut codec = String::new();
+                for track in reader.tracks().values() {
+                    if matches!(track.track_type(), Ok(mp4::TrackType::Video)) {
+                        w = Some(track.width() as u32);
+                        h = Some(track.height() as u32);
+                        codec = match track.media_type() {
+                            Ok(mp4::MediaType::H264) => "h264".to_string(),
+                            Ok(mp4::MediaType::H265) => "hevc".to_string(),
+                            _ => "other".to_string(),
+                        };
+                        break;
+                    }
+                }
+                return (codec, String::new(), w, h, dur);
+            }
+        }
+    }
+
+    (String::new(), String::new(), None, None, 10)
+}
+
+/// Pastikan video 100% kompatibel dengan pemutar Status WhatsApp:
+/// - Codec H.264 (`yuv420p`) + AAC + `faststart` (jika sumber HEVC/H.265/10-bit/durasi >60s otomatis dikonversi)
+/// - Menghasilkan `jpeg_thumbnail`, `seconds`, `width`, dan `height` yang akurat.
+fn prepare_status_video(in_path: &Path) -> Result<PreparedStatusVideo, String> {
+    let seq = SW_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp_dir = std::env::temp_dir();
+    let out_path = tmp_dir.join(format!("wabot_sw_out_{pid}_{seq}.mp4"));
+    let thumb_path = tmp_dir.join(format!("wabot_sw_thumb_{pid}_{seq}.jpg"));
+
+    let (codec, pix_fmt, mut width, mut height, mut seconds) = probe_video_meta(in_path);
+    let is_h264_compat = codec == "h264"
+        && (pix_fmt.is_empty() || pix_fmt == "yuv420p")
+        && seconds <= 60;
+
+    let final_path = if is_h264_compat {
+        // Fast remux: tambahkan -movflags +faststart (~0.05 detik)
+        let ok = StdCommand::new("ffmpeg")
+            .args(["-y", "-loglevel", "error", "-i"])
+            .arg(in_path)
+            .args(["-c", "copy", "-movflags", "+faststart"])
+            .arg(&out_path)
+            .status()
+            .is_ok_and(|s| s.success());
+        if ok && out_path.exists() {
+            out_path.as_path()
+        } else {
+            in_path
+        }
+    } else {
+        // Transcode ke H.264 yuv420p + AAC + faststart (maks 60 detik untuk Status WA)
+        let ok = StdCommand::new("ffmpeg")
+            .args(["-y", "-loglevel", "error", "-i"])
+            .arg(in_path)
+            .args([
+                "-t",
+                "60",
+                "-c:v",
+                "libx264",
+                "-profile:v",
+                "main",
+                "-pix_fmt",
+                "yuv420p",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "24",
+                "-vf",
+                "scale='min(720,iw)':-2",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                "-ac",
+                "2",
+                "-movflags",
+                "+faststart",
+            ])
+            .arg(&out_path)
+            .status()
+            .is_ok_and(|s| s.success());
+        if ok && out_path.exists() {
+            let (_, _, nw, nh, nd) = probe_video_meta(&out_path);
+            if nw.is_some() {
+                width = nw;
+            }
+            if nh.is_some() {
+                height = nh;
+            }
+            if nd > 0 {
+                seconds = nd;
+            }
+            out_path.as_path()
+        } else {
+            in_path
+        }
+    };
+
+    // Buat thumbnail JPEG untuk preview Status
+    let thumb_ok = StdCommand::new("ffmpeg")
+        .args(["-y", "-loglevel", "error", "-i"])
+        .arg(final_path)
+        .args(["-ss", "00:00:00.5", "-vframes", "1", "-vf", "scale=320:-2", "-q:v", "6"])
+        .arg(&thumb_path)
+        .status()
+        .is_ok_and(|s| s.success());
+
+    let jpeg_thumbnail = if thumb_ok {
+        std::fs::read(&thumb_path).ok().filter(|b| !b.is_empty())
+    } else {
+        None
+    };
+
+    let bytes = std::fs::read(final_path).map_err(|e| format!("gagal membaca video hasil: {e}"))?;
+    let _ = std::fs::remove_file(&out_path);
+    let _ = std::fs::remove_file(&thumb_path);
+
+    if bytes.is_empty() {
+        return Err("file video hasil kosong".to_string());
+    }
+
+    Ok(PreparedStatusVideo {
+        bytes,
+        seconds: seconds.clamp(1, 60),
+        width,
+        height,
+        jpeg_thumbnail,
+    })
+}
+
+fn download_url_to_temp(
+    agent: &ureq::Agent,
+    url: &str,
+    ua: &str,
+    referer: Option<&str>,
+) -> Result<std::path::PathBuf, String> {
+    let seq = SW_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = std::env::temp_dir().join(format!("wabot_sw_in_{}_{seq}.mp4", std::process::id()));
+
+    let mut req = agent.get(url).header("User-Agent", ua);
+    if let Some(r) = referer {
+        req = req.header("Referer", r);
+    }
+    let mut resp = req
+        .call()
+        .map_err(|e| format!("gagal mengunduh video: {e}"))?;
+
+    let mut total: u64 = 0;
+    {
+        let file = File::create(&tmp_path).map_err(|e| format!("gagal membuat file sementara: {e}"))?;
+        let mut writer = BufWriter::with_capacity(64 * 1024, file);
+        let mut reader = resp.body_mut().as_reader().take(MAX_SW_VIDEO_BYTES + 1);
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = reader
+                .read(&mut buf)
+                .map_err(|e| format!("gagal membaca stream video: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            total += n as u64;
+            if total > MAX_SW_VIDEO_BYTES {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err("ukuran video melebihi batas 60 MB".to_string());
+            }
+            writer
+                .write_all(&buf[..n])
+                .map_err(|e| format!("gagal menulis file sementara: {e}"))?;
+        }
+        writer
+            .flush()
+            .map_err(|e| format!("gagal flush file sementara: {e}"))?;
+    }
+
+    if total == 0 {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err("stream video kosong".to_string());
+    }
+
+    Ok(tmp_path)
+}
+
+fn build_status_video_message(
+    upload: whatsapp_rust::upload::UploadResponse,
+    prepared: &PreparedStatusVideo,
+    caption: Option<String>,
+) -> wa::Message {
+    let mut new_vid = wa::message::VideoMessage::default();
+    new_vid.url = Some(upload.url);
+    new_vid.direct_path = Some(upload.direct_path);
+    new_vid.media_key = Some(upload.media_key.to_vec());
+    new_vid.file_enc_sha256 = Some(upload.file_enc_sha256.to_vec());
+    new_vid.file_sha256 = Some(upload.file_sha256.to_vec());
+    new_vid.file_length = Some(upload.file_length);
+    new_vid.media_key_timestamp = Some(upload.media_key_timestamp);
+    new_vid.streaming_sidecar = upload.streaming_sidecar;
+    new_vid.mimetype = Some("video/mp4".to_string());
+    new_vid.seconds = Some(prepared.seconds);
+    new_vid.width = prepared.width;
+    new_vid.height = prepared.height;
+    new_vid.jpeg_thumbnail = prepared.jpeg_thumbnail.clone();
+    new_vid.caption = caption;
+
+    let mut m = wa::Message::default();
+    m.video_message = MessageField::some(new_vid);
+    m
 }
 
 impl Command for SwGc {
@@ -203,41 +476,53 @@ impl Command for SwGc {
                 let url_owned = spec.url.clone();
                 let plat = spec.platform.clone();
 
-                let resolved: Result<(String, ureq::Agent, &'static str, Option<&'static str>, &'static str), String> =
-                    match tokio::task::spawn_blocking(move || match plat.as_str() {
-                        "tt" | "tiktok" => {
-                            let (stream_url, ag) = resolve_tiktok_video_url(&url_owned)?;
-                            Ok((
-                                stream_url,
-                                ag,
-                                TIKTOK_USER_AGENT,
-                                Some("https://www.tiktok.com/"),
-                                "TikTok Video",
-                            ))
-                        }
-                        "ig" | "instagram" | "reel" | "reels" => {
-                            let stream_url = resolve_instagram_video_url(&http, &url_owned)?;
-                            Ok((
-                                stream_url,
-                                http,
-                                IG_USER_AGENT,
-                                Some("https://www.instagram.com/"),
-                                "Instagram Video",
-                            ))
-                        }
-                        "fb" | "facebook" => {
-                            let stream_url = resolve_facebook_video_url(&url_owned)?;
-                            Ok((stream_url, http, FB_USER_AGENT, None, "Facebook Video"))
-                        }
-                        _ => Err("Platform tidak didukung. Gunakan `tt`, `ig`, atau `fb`.".to_string()),
+                let prepared_res: Result<(PreparedStatusVideo, &'static str), String> =
+                    match tokio::task::spawn_blocking(move || -> Result<_, String> {
+                        let (stream_url, agent, ua, referer, kind_label) = match plat.as_str() {
+                            "tt" | "tiktok" => {
+                                let (u, ag) = resolve_tiktok_video_url(&url_owned)?;
+                                (
+                                    u,
+                                    ag,
+                                    TIKTOK_USER_AGENT,
+                                    Some("https://www.tiktok.com/"),
+                                    "TikTok Video",
+                                )
+                            }
+                            "ig" | "instagram" | "reel" | "reels" => {
+                                let u = resolve_instagram_video_url(&http, &url_owned)?;
+                                (
+                                    u,
+                                    http,
+                                    IG_USER_AGENT,
+                                    Some("https://www.instagram.com/"),
+                                    "Instagram Video",
+                                )
+                            }
+                            "fb" | "facebook" => {
+                                let u = resolve_facebook_video_url(&url_owned)?;
+                                (u, http, FB_USER_AGENT, None, "Facebook Video")
+                            }
+                            _ => {
+                                return Err(
+                                    "Platform tidak didukung. Gunakan `tt`, `ig`, atau `fb`."
+                                        .to_string(),
+                                )
+                            }
+                        };
+
+                        let tmp_in = download_url_to_temp(&agent, &stream_url, ua, referer)?;
+                        let prepared = prepare_status_video(&tmp_in);
+                        let _ = std::fs::remove_file(&tmp_in);
+                        Ok((prepared?, kind_label))
                     })
                     .await
                     {
                         Ok(r) => r,
-                        Err(e) => Err(format!("task ekstraksi gagal: {e}")),
+                        Err(e) => Err(format!("task proses video gagal: {e}")),
                     };
 
-                let (stream_url, agent, ua, referer, kind_label) = match resolved {
+                let (prepared, kind_label) = match prepared_res {
                     Ok(v) => v,
                     Err(e) => {
                         ctx.reply_quoting(e).await?;
@@ -245,39 +530,12 @@ impl Command for SwGc {
                     }
                 };
 
-                let upload = match super::stream_download_and_upload(
-                    &ctx.client,
-                    agent,
-                    stream_url,
-                    ua,
-                    referer,
-                    MAX_SW_VIDEO_BYTES,
-                    MediaType::Video,
-                )
-                .await
-                {
-                    Ok(u) => u,
-                    Err(e) => {
-                        ctx.reply_quoting(format!("Gagal mengunduh video untuk SW Grup: {e}"))
-                            .await?;
-                        return Ok(());
-                    }
-                };
+                let upload = ctx
+                    .client
+                    .upload(prepared.bytes.clone(), MediaType::Video, Default::default())
+                    .await?;
 
-                let mut new_vid = wa::message::VideoMessage::default();
-                new_vid.url = Some(upload.url);
-                new_vid.direct_path = Some(upload.direct_path);
-                new_vid.media_key = Some(upload.media_key.to_vec());
-                new_vid.file_enc_sha256 = Some(upload.file_enc_sha256.to_vec());
-                new_vid.file_sha256 = Some(upload.file_sha256.to_vec());
-                new_vid.file_length = Some(upload.file_length);
-                new_vid.media_key_timestamp = Some(upload.media_key_timestamp);
-                new_vid.mimetype = Some("video/mp4".to_string());
-                new_vid.caption = spec.caption;
-
-                let mut inner = wa::Message::default();
-                inner.video_message = MessageField::some(new_vid);
-
+                let inner = build_status_video_message(upload, &prepared, spec.caption);
                 let status_msg = wrap_group_status(inner);
                 if let Err(e) = ctx.client.send_message(target_jid.clone(), status_msg).await {
                     ctx.reply_quoting(format!("Gagal mengirim SW Grup: {e}"))
@@ -372,31 +630,44 @@ impl Command for SwGc {
                             return Ok(());
                         }
                     };
+
+                    let prepared_res = tokio::task::spawn_blocking(move || -> Result<_, String> {
+                        let seq = SW_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                        let tmp_in = std::env::temp_dir()
+                            .join(format!("wabot_sw_rep_{}_{seq}.mp4", std::process::id()));
+                        std::fs::write(&tmp_in, &bytes)
+                            .map_err(|e| format!("gagal menulis video sementara: {e}"))?;
+                        let res = prepare_status_video(&tmp_in);
+                        let _ = std::fs::remove_file(&tmp_in);
+                        res
+                    })
+                    .await;
+
+                    let prepared = match prepared_res {
+                        Ok(Ok(p)) => p,
+                        Ok(Err(e)) => {
+                            ctx.reply_quoting(format!("Gagal menyiapkan video SW: {e}"))
+                                .await?;
+                            return Ok(());
+                        }
+                        Err(e) => {
+                            ctx.reply_quoting(format!("Gagal memproses video: {e}"))
+                                .await?;
+                            return Ok(());
+                        }
+                    };
+
                     let upload = ctx
                         .client
-                        .upload(bytes, MediaType::Video, Default::default())
+                        .upload(prepared.bytes.clone(), MediaType::Video, Default::default())
                         .await?;
 
-                    let mut new_vid = wa::message::VideoMessage::default();
-                    new_vid.url = Some(upload.url);
-                    new_vid.direct_path = Some(upload.direct_path);
-                    new_vid.media_key = Some(upload.media_key.to_vec());
-                    new_vid.file_enc_sha256 = Some(upload.file_enc_sha256.to_vec());
-                    new_vid.file_sha256 = Some(upload.file_sha256.to_vec());
-                    new_vid.file_length = Some(upload.file_length);
-                    new_vid.media_key_timestamp = Some(upload.media_key_timestamp);
-                    new_vid.mimetype = vid
-                        .mimetype
-                        .clone()
-                        .or_else(|| Some("video/mp4".to_string()));
-                    new_vid.seconds = vid.seconds;
-                    if !text_arg.is_empty() {
-                        new_vid.caption = Some(text_arg);
-                    }
-
-                    let mut m = wa::Message::default();
-                    m.video_message = MessageField::some(new_vid);
-                    (m, "Video")
+                    let cap = if text_arg.is_empty() {
+                        None
+                    } else {
+                        Some(text_arg)
+                    };
+                    (build_status_video_message(upload, &prepared, cap), "Video")
                 }
                 Some(SwMedia::Audio(aud)) => {
                     let bytes = match ctx.client.download(aud, DownloadLimits::default()).await {
