@@ -84,11 +84,15 @@ jobs:
           fi
 
       - name: Trigger instant auto-update webhook
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.UPDATE_WEBHOOK_URL != ''
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           WEBHOOK_URL: ${{ secrets.UPDATE_WEBHOOK_URL }}
           WEBHOOK_SECRET: ${{ secrets.UPDATE_WEBHOOK_SECRET }}
         run: |
+          if [ -z "$WEBHOOK_URL" ]; then
+            echo "UPDATE_WEBHOOK_URL belum diatur, lewati trigger webhook."
+            exit 0
+          fi
           TARGET="${WEBHOOK_URL%/}/webhook"
           curl -fsS -m 15 -X POST "$TARGET" \
             -H "X-Update-Secret: $WEBHOOK_SECRET" \
