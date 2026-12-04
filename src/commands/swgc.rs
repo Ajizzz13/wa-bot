@@ -12,6 +12,7 @@ use whatsapp_rust::bot::MessageContext;
 use whatsapp_rust::download::DownloadLimits;
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::wacore::download::MediaType;
+use whatsapp_rust::NodeBuilder;
 
 use super::facebook::{resolve_facebook_video_url, FB_USER_AGENT};
 use super::group_access::normalize_group_id;
@@ -24,7 +25,7 @@ pub struct SwGc;
 const MAX_SW_VIDEO_BYTES: u64 = 60 * 1024 * 1024;
 const MAX_SW_VIDEO_SECS: u32 = 90;
 const MAX_SW_IMAGE_DIM: u32 = 1600;
-const THUMB_MAX_DIM: u32 = 320;
+const THUMB_MAX_DIM: u32 = 96;
 static SW_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 enum SwMedia<'a> {
@@ -151,13 +152,118 @@ fn parse_target_and_text(ctx: &MessageContext, before: &str) -> Result<(Jid, Str
     Err("Jalankan `/swgc` di dalam grup, atau sertakan ID grup: `/swgc <id_grup> <teks>` atau `/swgc <id_grup> -- tt <url>`")
 }
 
-fn wrap_group_status(inner: wa::Message) -> wa::Message {
+fn generate_message_secret() -> Vec<u8> {
+    let mut buf = [0u8; 32];
+    if let Ok(mut f) = File::open("/dev/urandom") {
+        if f.read_exact(&mut buf).is_ok() {
+            return buf.to_vec();
+        }
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(1);
+    let seq = SW_TMP_SEQ.fetch_add(1, Ordering::Relaxed) as u128;
+    let mut state = nanos ^ (seq.wrapping_mul(0x9e37_79b9_7f4a_7c15)) ^ (std::process::id() as u128);
+    for chunk in buf.chunks_exact_mut(8) {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        chunk.copy_from_slice(&(state as u64).to_le_bytes());
+    }
+    buf.to_vec()
+}
+
+fn build_group_status_context(
+    source_type: wa::context_info::StatusSourceType,
+    author_jid: Option<&str>,
+) -> wa::ContextInfo {
+    let mut ci = wa::ContextInfo::default();
+    ci.is_group_status = Some(true);
+    ci.status_source_type = Some(source_type);
+    if let Some(author) = author_jid.filter(|s| !s.is_empty()) {
+        let mut gs = wa::status_attribution::GroupStatus::default();
+        gs.author_jid = Some(author.to_string());
+
+        let mut attr = wa::StatusAttribution::default();
+        attr.r#type = Some(wa::status_attribution::Type::GROUP_STATUS);
+        attr.attribution_data = Some(wa::status_attribution::AttributionData::GroupStatus(
+            Box::new(gs),
+        ));
+        ci.status_attributions.push(attr);
+    }
+    ci
+}
+
+fn resolve_author_jid(client: &Client) -> Option<String> {
+    if let Some(lid) = client.lid() {
+        return Some(format!("{}@lid", lid.user_base()));
+    }
+    if let Some(pn) = client.pn() {
+        return Some(format!("{}@s.whatsapp.net", pn.user_base()));
+    }
+    None
+}
+
+fn wrap_group_status(mut inner: wa::Message, author_jid: Option<&str>) -> wa::Message {
+    if let Some(img) = inner.image_message.as_option_mut() {
+        if img.context_info.is_unset() {
+            img.context_info = MessageField::some(build_group_status_context(
+                wa::context_info::StatusSourceType::IMAGE,
+                author_jid,
+            ));
+        }
+    } else if let Some(vid) = inner.video_message.as_option_mut() {
+        if vid.context_info.is_unset() {
+            let st = if vid.gif_playback == Some(true) {
+                wa::context_info::StatusSourceType::GIF
+            } else {
+                wa::context_info::StatusSourceType::VIDEO
+            };
+            vid.context_info = MessageField::some(build_group_status_context(st, author_jid));
+        }
+    } else if let Some(aud) = inner.audio_message.as_option_mut() {
+        if aud.context_info.is_unset() {
+            aud.context_info = MessageField::some(build_group_status_context(
+                wa::context_info::StatusSourceType::AUDIO,
+                author_jid,
+            ));
+        }
+    } else if let Some(ext) = inner.extended_text_message.as_option_mut() {
+        if ext.context_info.is_unset() {
+            ext.context_info = MessageField::some(build_group_status_context(
+                wa::context_info::StatusSourceType::TEXT,
+                author_jid,
+            ));
+        }
+    }
+
     let mut fp = wa::message::FutureProofMessage::default();
     fp.message = MessageField::some(inner);
 
+    let mut mci = wa::MessageContextInfo::default();
+    mci.message_secret = Some(generate_message_secret());
+
     let mut outer = wa::Message::default();
     outer.group_status_message_v2 = MessageField::some(fp);
+    outer.message_context_info = MessageField::some(mci);
     outer
+}
+
+async fn send_group_status(
+    client: &Client,
+    target_jid: &Jid,
+    inner: wa::Message,
+) -> Result<SendResult, SendError> {
+    let author = resolve_author_jid(client);
+    let status_msg = wrap_group_status(inner, author.as_deref());
+    let meta = NodeBuilder::new("meta")
+        .attr("is_group_status", "true")
+        .attr("origin", "group_status")
+        .build();
+    let req = SendRequest::new(target_jid, status_msg)
+        .with_options(SendOptions::default().with_extra_stanza_nodes(vec![meta]));
+    client.send(req).await
 }
 
 /// Baca metadata video (codec, pix_fmt, width, height, duration) via ffprobe,
@@ -484,7 +590,7 @@ fn prepare_status_image(raw_bytes: &[u8]) -> Result<PreparedStatusImage, String>
     );
     let thumb_rgb = thumb_dyn.to_rgb8();
     let mut thumb_bytes = Vec::new();
-    let jpeg_thumbnail = if JpegEncoder::new_with_quality(&mut thumb_bytes, 65)
+    let jpeg_thumbnail = if JpegEncoder::new_with_quality(&mut thumb_bytes, 50)
         .encode_image(&thumb_rgb)
         .is_ok()
         && !thumb_bytes.is_empty()
@@ -519,7 +625,7 @@ fn build_status_image_message(
     new_img.width = Some(prepared.width);
     new_img.height = Some(prepared.height);
     new_img.jpeg_thumbnail = prepared.jpeg_thumbnail.clone();
-    new_img.view_once = Some(false);
+    new_img.image_source_type = Some(wa::message::image_message::ImageSourceType::USER_IMAGE);
     new_img.caption = caption;
 
     let mut m = wa::Message::default();
@@ -680,8 +786,7 @@ impl Command for SwGc {
                     .await?;
 
                 let inner = build_status_video_message(upload, &prepared, spec.caption);
-                let status_msg = wrap_group_status(inner);
-                if let Err(e) = ctx.client.send_message(target_jid.clone(), status_msg).await {
+                if let Err(e) = send_group_status(&ctx.client, &target_jid, inner).await {
                     ctx.reply_quoting(format!("Gagal mengirim SW Grup: {e}"))
                         .await?;
                     return Ok(());
@@ -758,6 +863,14 @@ impl Command for SwGc {
                         .client
                         .upload(prepared.bytes.clone(), MediaType::Image, Default::default())
                         .await?;
+                    eprintln!(
+                        "[SWGC Foto] {}x{}, jpeg={}B, thumb={}B, path={}",
+                        prepared.width,
+                        prepared.height,
+                        prepared.bytes.len(),
+                        prepared.jpeg_thumbnail.as_ref().map_or(0, Vec::len),
+                        upload.direct_path
+                    );
 
                     let cap = if text_arg.is_empty() {
                         None
@@ -866,8 +979,7 @@ impl Command for SwGc {
                 }
             };
 
-            let status_msg = wrap_group_status(inner_msg);
-            if let Err(e) = ctx.client.send_message(target_jid.clone(), status_msg).await {
+            if let Err(e) = send_group_status(&ctx.client, &target_jid, inner_msg).await {
                 ctx.reply_quoting(format!("Gagal mengirim SW Grup: {e}"))
                     .await?;
                 return Ok(());
@@ -936,5 +1048,37 @@ mod tests {
             .to_rgb8();
         let corner = decoded.get_pixel(1500, 700).0;
         assert!(corner[0] > 240 && corner[1] > 240 && corner[2] > 240);
+    }
+
+    #[test]
+    fn wraps_group_status_with_context_attribution_and_secret() {
+        let mut inner = wa::Message::default();
+        inner.image_message = MessageField::some(wa::message::ImageMessage::default());
+
+        let wrapped = wrap_group_status(inner, Some("1234567890@lid"));
+        let secret = wrapped
+            .message_context_info
+            .as_option()
+            .and_then(|mci| mci.message_secret.as_ref())
+            .expect("message_secret");
+        assert_eq!(secret.len(), 32);
+
+        let inner_img = wrapped
+            .group_status_message_v2
+            .as_option()
+            .and_then(|fp| fp.message.as_option())
+            .and_then(|m| m.image_message.as_option())
+            .expect("wrapped image_message");
+        let ci = inner_img.context_info.as_option().expect("context_info");
+        assert_eq!(ci.is_group_status, Some(true));
+        assert_eq!(
+            ci.status_source_type,
+            Some(wa::context_info::StatusSourceType::IMAGE)
+        );
+        assert_eq!(ci.status_attributions.len(), 1);
+        assert_eq!(
+            ci.status_attributions[0].r#type,
+            Some(wa::status_attribution::Type::GROUP_STATUS)
+        );
     }
 }
