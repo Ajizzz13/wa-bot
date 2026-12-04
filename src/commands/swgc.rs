@@ -5,6 +5,9 @@ use std::process::Command as StdCommand;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use image::codecs::jpeg::JpegEncoder;
+use image::imageops::FilterType;
+use image::{DynamicImage, GenericImageView, RgbImage};
 use whatsapp_rust::bot::MessageContext;
 use whatsapp_rust::download::DownloadLimits;
 use whatsapp_rust::prelude::*;
@@ -20,6 +23,8 @@ pub struct SwGc;
 
 const MAX_SW_VIDEO_BYTES: u64 = 60 * 1024 * 1024;
 const MAX_SW_VIDEO_SECS: u32 = 90;
+const MAX_SW_IMAGE_DIM: u32 = 1600;
+const THUMB_MAX_DIM: u32 = 320;
 static SW_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 enum SwMedia<'a> {
@@ -33,6 +38,13 @@ struct DownloaderSpec {
     platform: String,
     url: String,
     caption: Option<String>,
+}
+
+struct PreparedStatusImage {
+    bytes: Vec<u8>,
+    width: u32,
+    height: u32,
+    jpeg_thumbnail: Option<Vec<u8>>,
 }
 
 struct PreparedStatusVideo {
@@ -384,6 +396,137 @@ fn download_url_to_temp(
     Ok(tmp_path)
 }
 
+fn flatten_to_rgb(img: &DynamicImage) -> RgbImage {
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let mut out = Vec::with_capacity((w as usize) * (h as usize) * 3);
+    for px in rgba.as_raw().chunks_exact(4) {
+        let alpha = px[3] as u16;
+        if alpha == 255 {
+            out.extend_from_slice(&px[..3]);
+        } else {
+            let inv = 255u16 - alpha;
+            out.push(((px[0] as u16 * alpha + 255 * inv) / 255) as u8);
+            out.push(((px[1] as u16 * alpha + 255 * inv) / 255) as u8);
+            out.push(((px[2] as u16 * alpha + 255 * inv) / 255) as u8);
+        }
+    }
+    RgbImage::from_raw(w, h, out).expect("buffer matches dimensions")
+}
+
+fn decode_image_with_ffmpeg_fallback(raw_bytes: &[u8]) -> Result<DynamicImage, String> {
+    if let Ok(img) = image::load_from_memory(raw_bytes) {
+        return Ok(img);
+    }
+
+    let seq = SW_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp_dir = std::env::temp_dir();
+    let in_path = tmp_dir.join(format!("wabot_sw_img_in_{pid}_{seq}.bin"));
+    let out_path = tmp_dir.join(format!("wabot_sw_img_out_{pid}_{seq}.jpg"));
+
+    std::fs::write(&in_path, raw_bytes)
+        .map_err(|e| format!("gagal menulis gambar sementara: {e}"))?;
+
+    let ok = StdCommand::new("ffmpeg")
+        .args(["-y", "-loglevel", "error", "-i"])
+        .arg(&in_path)
+        .args(["-frames:v", "1", "-q:v", "2"])
+        .arg(&out_path)
+        .status()
+        .is_ok_and(|s| s.success());
+
+    let converted = if ok {
+        std::fs::read(&out_path).ok()
+    } else {
+        None
+    };
+    let _ = std::fs::remove_file(&in_path);
+    let _ = std::fs::remove_file(&out_path);
+
+    let jpg_bytes = converted
+        .filter(|b| !b.is_empty())
+        .ok_or_else(|| "format gambar tidak dikenali atau rusak".to_string())?;
+    image::load_from_memory(&jpg_bytes)
+        .map_err(|e| format!("gagal decode gambar konversi: {e}"))
+}
+
+/// Pastikan foto 100% kompatibel dengan pemutar Status WhatsApp:
+/// - Flatten transparansi (alpha -> putih), skala maks 1600px, encode baseline JPEG (`image/jpeg`)
+/// - Menghasilkan `width`, `height`, dan `jpeg_thumbnail` yang akurat agar tidak blank hitam.
+fn prepare_status_image(raw_bytes: &[u8]) -> Result<PreparedStatusImage, String> {
+    let dyn_img = decode_image_with_ffmpeg_fallback(raw_bytes)?;
+    let (orig_w, orig_h) = dyn_img.dimensions();
+    if orig_w == 0 || orig_h == 0 {
+        return Err("dimensi gambar tidak valid".to_string());
+    }
+
+    let resized = if orig_w > MAX_SW_IMAGE_DIM || orig_h > MAX_SW_IMAGE_DIM {
+        dyn_img.resize(MAX_SW_IMAGE_DIM, MAX_SW_IMAGE_DIM, FilterType::Lanczos3)
+    } else {
+        dyn_img
+    };
+    let (width, height) = resized.dimensions();
+    let rgb = flatten_to_rgb(&resized);
+
+    let mut jpeg_bytes = Vec::new();
+    JpegEncoder::new_with_quality(&mut jpeg_bytes, 88)
+        .encode_image(&rgb)
+        .map_err(|e| format!("gagal encode JPEG gambar: {e}"))?;
+    if jpeg_bytes.is_empty() {
+        return Err("hasil encode JPEG gambar kosong".to_string());
+    }
+
+    let thumb_dyn = DynamicImage::ImageRgb8(rgb).resize(
+        THUMB_MAX_DIM,
+        THUMB_MAX_DIM,
+        FilterType::Triangle,
+    );
+    let thumb_rgb = thumb_dyn.to_rgb8();
+    let mut thumb_bytes = Vec::new();
+    let jpeg_thumbnail = if JpegEncoder::new_with_quality(&mut thumb_bytes, 65)
+        .encode_image(&thumb_rgb)
+        .is_ok()
+        && !thumb_bytes.is_empty()
+    {
+        Some(thumb_bytes)
+    } else {
+        None
+    };
+
+    Ok(PreparedStatusImage {
+        bytes: jpeg_bytes,
+        width,
+        height,
+        jpeg_thumbnail,
+    })
+}
+
+fn build_status_image_message(
+    upload: whatsapp_rust::upload::UploadResponse,
+    prepared: &PreparedStatusImage,
+    caption: Option<String>,
+) -> wa::Message {
+    let mut new_img = wa::message::ImageMessage::default();
+    new_img.url = Some(upload.url);
+    new_img.direct_path = Some(upload.direct_path);
+    new_img.media_key = Some(upload.media_key.to_vec());
+    new_img.file_enc_sha256 = Some(upload.file_enc_sha256.to_vec());
+    new_img.file_sha256 = Some(upload.file_sha256.to_vec());
+    new_img.file_length = Some(upload.file_length);
+    new_img.media_key_timestamp = Some(upload.media_key_timestamp);
+    new_img.mimetype = Some("image/jpeg".to_string());
+    new_img.width = Some(prepared.width);
+    new_img.height = Some(prepared.height);
+    new_img.jpeg_thumbnail = prepared.jpeg_thumbnail.clone();
+    new_img.view_once = Some(false);
+    new_img.caption = caption;
+
+    let mut m = wa::Message::default();
+    m.image_message = MessageField::some(new_img);
+    m
+}
+
 fn build_status_video_message(
     upload: whatsapp_rust::upload::UploadResponse,
     prepared: &PreparedStatusVideo,
@@ -593,30 +736,35 @@ impl Command for SwGc {
                             return Ok(());
                         }
                     };
+
+                    let prepared_res =
+                        tokio::task::spawn_blocking(move || prepare_status_image(&bytes)).await;
+
+                    let prepared = match prepared_res {
+                        Ok(Ok(p)) => p,
+                        Ok(Err(e)) => {
+                            ctx.reply_quoting(format!("Gagal menyiapkan foto SW: {e}"))
+                                .await?;
+                            return Ok(());
+                        }
+                        Err(e) => {
+                            ctx.reply_quoting(format!("Gagal memproses foto: {e}"))
+                                .await?;
+                            return Ok(());
+                        }
+                    };
+
                     let upload = ctx
                         .client
-                        .upload(bytes, MediaType::Image, Default::default())
+                        .upload(prepared.bytes.clone(), MediaType::Image, Default::default())
                         .await?;
 
-                    let mut new_img = wa::message::ImageMessage::default();
-                    new_img.url = Some(upload.url);
-                    new_img.direct_path = Some(upload.direct_path);
-                    new_img.media_key = Some(upload.media_key.to_vec());
-                    new_img.file_enc_sha256 = Some(upload.file_enc_sha256.to_vec());
-                    new_img.file_sha256 = Some(upload.file_sha256.to_vec());
-                    new_img.file_length = Some(upload.file_length);
-                    new_img.media_key_timestamp = Some(upload.media_key_timestamp);
-                    new_img.mimetype = img
-                        .mimetype
-                        .clone()
-                        .or_else(|| Some("image/jpeg".to_string()));
-                    if !text_arg.is_empty() {
-                        new_img.caption = Some(text_arg);
-                    }
-
-                    let mut m = wa::Message::default();
-                    m.image_message = MessageField::some(new_img);
-                    (m, "Foto")
+                    let cap = if text_arg.is_empty() {
+                        None
+                    } else {
+                        Some(text_arg)
+                    };
+                    (build_status_image_message(upload, &prepared, cap), "Foto")
                 }
                 Some(SwMedia::Video(vid)) => {
                     let bytes = match ctx.client.download(vid, DownloadLimits::default()).await {
@@ -758,5 +906,35 @@ mod tests {
         assert_eq!(spec2.platform, "ig");
         assert_eq!(spec2.url, "https://www.instagram.com/reel/XYZ/");
         assert_eq!(spec2.caption, None);
+    }
+
+    #[test]
+    fn prepares_status_image_with_dimensions_thumbnail_and_white_alpha() {
+        let mut rgba = image::RgbaImage::new(2000, 1000);
+        for px in rgba.pixels_mut() {
+            *px = image::Rgba([0, 0, 0, 0]);
+        }
+        rgba.put_pixel(10, 10, image::Rgba([20, 40, 220, 255]));
+
+        let mut png_buf = Vec::new();
+        DynamicImage::ImageRgba8(rgba)
+            .write_to(&mut std::io::Cursor::new(&mut png_buf), image::ImageFormat::Png)
+            .expect("encode png");
+
+        let prepared = prepare_status_image(&png_buf).expect("prepare_status_image");
+        assert_eq!(prepared.width, 1600);
+        assert_eq!(prepared.height, 800);
+        assert!(prepared.bytes.starts_with(&[0xFF, 0xD8, 0xFF]));
+
+        let thumb = prepared.jpeg_thumbnail.expect("jpeg_thumbnail");
+        assert!(thumb.starts_with(&[0xFF, 0xD8, 0xFF]));
+        let thumb_img = image::load_from_memory(&thumb).expect("decode thumb");
+        assert!(thumb_img.width() <= THUMB_MAX_DIM && thumb_img.height() <= THUMB_MAX_DIM);
+
+        let decoded = image::load_from_memory(&prepared.bytes)
+            .expect("decode output jpeg")
+            .to_rgb8();
+        let corner = decoded.get_pixel(1500, 700).0;
+        assert!(corner[0] > 240 && corner[1] > 240 && corner[2] > 240);
     }
 }
