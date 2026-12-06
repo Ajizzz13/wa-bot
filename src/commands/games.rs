@@ -1571,7 +1571,13 @@ fn parse_ww_night_action(text: &str) -> Option<(&'static str, usize)> {
 }
 
 fn split_ww_command(args: &str) -> (String, String) {
-    let s = args.trim().trim_start_matches('/').trim().to_ascii_lowercase();
+    let mut s = args.trim().trim_start_matches('/').trim().to_ascii_lowercase();
+    // Args Biasanya sudah tanpa "/ww", tapi terima juga "/ww join" / "werewolf vote 2".
+    if let Some((first, rest)) = s.split_once(char::is_whitespace) {
+        if first == "ww" || first == "werewolf" {
+            s = rest.trim().to_string();
+        }
+    }
     const CMDS: &[&str] = &[
         "create", "buat", "join", "masuk", "start", "mulai", "vote", "stop", "bubar",
     ];
@@ -2505,6 +2511,7 @@ mod tests {
     fn parses_ww_subcommands_and_vote_targets() {
         assert_eq!(split_ww_command("create"), ("create".to_string(), String::new()));
         assert_eq!(split_ww_command("/ww join"), ("join".to_string(), String::new()));
+        assert_eq!(split_ww_command("werewolf vote 2"), ("vote".to_string(), "2".to_string()));
         assert_eq!(split_ww_command("vote 2"), ("vote".to_string(), "2".to_string()));
         assert_eq!(split_ww_command("VOTE<3>"), ("vote".to_string(), "<3>".to_string()));
         assert_eq!(split_ww_command("vote nomor 4"), ("vote".to_string(), "nomor 4".to_string()));
