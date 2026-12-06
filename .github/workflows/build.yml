@@ -49,7 +49,7 @@ jobs:
           fi
 
   build:
-    name: Build (musl, x86_64, static)
+    name: Build (x86_64-unknown-linux-gnu)
     if: github.event_name != 'workflow_dispatch' || !inputs.test_webhook_only
     runs-on: ubuntu-latest
     env:
@@ -64,28 +64,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install musl-tools + Zig C/C++ cross toolchain
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends musl-tools musl-dev make nasm xz-utils
-          mkdir -p /opt/zig
-          curl -L --retry 3 --connect-timeout 30 -fSL https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz -o /tmp/zig.tar.xz
-          tar -xJf /tmp/zig.tar.xz -C /opt/zig --strip-components=1
-          echo "/opt/zig" >> "$GITHUB_PATH"
-          printf '%s\n' '#!/usr/bin/env bash' 'exec /opt/zig/zig cc -target x86_64-linux-musl "$@"' > /tmp/x86_64-linux-musl-gcc
-          printf '%s\n' '#!/usr/bin/env bash' 'exec /opt/zig/zig c++ -target x86_64-linux-musl "$@"' > /tmp/x86_64-linux-musl-g++
-          chmod +x /tmp/x86_64-linux-musl-gcc /tmp/x86_64-linux-musl-g++
-          echo "/tmp" >> "$GITHUB_PATH"
-          echo "CC_x86_64_unknown_linux_musl=x86_64-linux-musl-gcc" >> "$GITHUB_ENV"
-          echo "CXX_x86_64_unknown_linux_musl=x86_64-linux-musl-g++" >> "$GITHUB_ENV"
-          echo "AR_x86_64_unknown_linux_musl=ar" >> "$GITHUB_ENV"
-          x86_64-linux-musl-gcc --version | head -1
-          x86_64-linux-musl-g++ --version | head -1
+      - name: Install C/C++ toolchain
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends g++ make nasm
 
       - name: Install Rust nightly
         uses: dtolnay/rust-toolchain@nightly
         with:
-          targets: x86_64-unknown-linux-musl
+          targets: x86_64-unknown-linux-gnu
 
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.9
@@ -93,13 +78,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-          shared-key: musl-x86_64
+          shared-key: gnu-x86_64
 
       - name: Build (static)
-        run: cargo build --release --target x86_64-unknown-linux-musl --bin wa-bot
+        run: cargo build --release --target x86_64-unknown-linux-gnu --bin wa-bot
 
       - name: Test
-        run: cargo test --release --target x86_64-unknown-linux-musl --bin wa-bot
+        run: cargo test --release --target x86_64-unknown-linux-gnu --bin wa-bot
 
       - name: sccache stats
         if: always()
@@ -108,7 +93,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: wa-bot-linux-x86_64-musl
-          path: target/x86_64-unknown-linux-musl/release/wa-bot
+          path: target/x86_64-unknown-linux-gnu/release/wa-bot
           retention-days: 30
 
       - name: Publish rolling latest release
@@ -116,7 +101,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          BIN="target/x86_64-unknown-linux-musl/release/wa-bot"
+          BIN="target/x86_64-unknown-linux-gnu/release/wa-bot"
           cp "$BIN" wa-bot-linux-x86_64-musl
           SHA256=$(sha256sum wa-bot-linux-x86_64-musl | awk '{print $1}')
           SHORT_SHA="${GITHUB_SHA::7}"
