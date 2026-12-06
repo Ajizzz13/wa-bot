@@ -246,9 +246,110 @@ fn convert_to_webp(
     Ok(webp_bytes)
 }
 
+const MAX_STICKER_BYTES: usize = 1024 * 1024;
+const ASPECT_MIN: f64 = 0.75;
+const ASPECT_MAX: f64 = 1.35;
+
+#[derive(Clone, Copy, Debug)]
+struct VideoMeta {
+    duration: f64,
+    width: u32,
+    height: u32,
+}
+
+#[derive(Debug)]
+struct VideoSticker {
+    bytes: Vec<u8>,
+    width: u32,
+    height: u32,
+    seconds: u32,
+}
+
+fn json_num(value: Option<&serde_json::Value>) -> Option<f64> {
+    let v = value?;
+    v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
+}
+
+fn probe_video_meta(
+    video_bytes: &[u8],
+) -> Result<VideoMeta, Box<dyn std::error::Error + Send + Sync>> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let in_path = format!("/tmp/wa_probe_in_{}_{}.mp4", std::process::id(), now);
+
+    struct FileCleaner(String);
+    impl Drop for FileCleaner {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _cleaner = FileCleaner(in_path.clone());
+    std::fs::write(&in_path, video_bytes)?;
+
+    let status = std::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height,duration",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "json",
+            &in_path,
+        ])
+        .output()
+        .map_err(|e| format!("gagal menjalankan ffprobe: {e}"))?;
+    if !status.status.success() {
+        let err = String::from_utf8_lossy(&status.stderr);
+        let last_err = err.lines().last().unwrap_or("unknown error");
+        return Err(format!("ffprobe error: {last_err}").into());
+    }
+
+    let info: serde_json::Value = serde_json::from_slice(&status.stdout)?;
+    let stream = info
+        .get("streams")
+        .and_then(|s| s.get(0))
+        .ok_or("stream video tidak ditemukan")?;
+    let width = json_num(stream.get("width")).unwrap_or(512.0).max(1.0) as u32;
+    let height = json_num(stream.get("height")).unwrap_or(512.0).max(1.0) as u32;
+    let duration = json_num(stream.get("duration"))
+        .or_else(|| json_num(info.get("format").and_then(|f| f.get("duration"))))
+        .unwrap_or(0.0);
+
+    Ok(VideoMeta {
+        duration,
+        width,
+        height,
+    })
+}
+
+/// Target dimensi stiker. Rasio mendekati 1:1 mengikuti video asli supaya tidak
+/// ada padding hitam; rasio jauh dari 1:1 di-crop kotak agar tidak ada outline.
+fn sticker_target_dimensions(width: u32, height: u32) -> (u32, u32, bool) {
+    let (w, h) = (width.max(1), height.max(1));
+    let ratio = w as f64 / h as f64;
+    if (ASPECT_MIN..=ASPECT_MAX).contains(&ratio) {
+        if w >= h {
+            let nh = ((512.0 * h as f64 / w as f64).round() as u32).clamp(1, 512);
+            (512, nh, true)
+        } else {
+            let nw = ((512.0 * w as f64 / h as f64).round() as u32).clamp(1, 512);
+            (nw, 512, true)
+        }
+    } else {
+        (512, 512, false)
+    }
+}
+
 fn convert_video_to_animated_webp(
     video_bytes: &[u8],
-) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+    meta: VideoMeta,
+) -> Result<VideoSticker, Box<dyn std::error::Error + Send + Sync>> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
@@ -266,43 +367,67 @@ fn convert_video_to_animated_webp(
     let _cleaner = FileCleaner(in_path.clone(), out_path.clone());
     std::fs::write(&in_path, video_bytes)?;
 
-    let status = std::process::Command::new("ffmpeg")
-        .args([
-            "-y",
-            "-i",
-            &in_path,
-            "-t",
-            "4",
-            "-vf",
-            "fps=12,scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000",
-            "-vcodec",
-            "libwebp_anim",
-            "-lossless",
-            "0",
-            "-q:v",
-            "45",
-            "-loop",
-            "0",
-            "-an",
-            &out_path,
-        ])
-        .output()
-        .map_err(|e| format!("gagal menjalankan ffmpeg: {e}"))?;
+    let seconds = if meta.duration.is_finite() && meta.duration > 0.2 {
+        meta.duration.min(10.0).max(0.5).round() as u32
+    } else {
+        4
+    };
+    let (width, height, keep_aspect) = sticker_target_dimensions(meta.width, meta.height);
+    let duration_arg = seconds.to_string();
 
-    if !status.status.success() {
-        let err = String::from_utf8_lossy(&status.stderr);
-        let last_err = err.lines().last().unwrap_or("unknown error");
-        return Err(format!("ffmpeg error: {last_err}").into());
+    // Turunkan fps/kualitas bertahap supaya tetap masuk batas 1 MB WhatsApp.
+    for (fps, quality) in [(12u32, 45u32), (10, 55), (8, 62), (6, 68)] {
+        let vf = if keep_aspect {
+            format!("fps={fps},scale={width}:{height}:flags=lanczos")
+        } else {
+            format!(
+                "fps={fps},scale=512:512:force_original_aspect_ratio=increase,crop=512:512"
+            )
+        };
+        let args = [
+            "-y".to_string(),
+            "-i".to_string(),
+            in_path.clone(),
+            "-t".to_string(),
+            duration_arg.clone(),
+            "-vf".to_string(),
+            vf,
+            "-vcodec".to_string(),
+            "libwebp_anim".to_string(),
+            "-lossless".to_string(),
+            "0".to_string(),
+            "-q:v".to_string(),
+            quality.to_string(),
+            "-loop".to_string(),
+            "0".to_string(),
+            "-an".to_string(),
+            out_path.clone(),
+        ];
+        let status = std::process::Command::new("ffmpeg")
+            .args(&args)
+            .output()
+            .map_err(|e| format!("gagal menjalankan ffmpeg: {e}"))?;
+        if !status.status.success() {
+            let err = String::from_utf8_lossy(&status.stderr);
+            let last_err = err.lines().last().unwrap_or("unknown error");
+            return Err(format!("ffmpeg error: {last_err}").into());
+        }
+
+        let webp_bytes = std::fs::read(&out_path)?;
+        if webp_bytes.is_empty() {
+            return Err("hasil stiker video kosong".into());
+        }
+        if webp_bytes.len() <= MAX_STICKER_BYTES {
+            return Ok(VideoSticker {
+                bytes: webp_bytes,
+                width,
+                height,
+                seconds,
+            });
+        }
     }
 
-    let webp_bytes = std::fs::read(&out_path)?;
-    if webp_bytes.is_empty() {
-        return Err("hasil stiker video kosong".into());
-    }
-    if webp_bytes.len() > 1024 * 1024 {
-        return Err("ukuran stiker video melebihi batas 1 MB WhatsApp".into());
-    }
-    Ok(webp_bytes)
+    Err("ukuran stiker video melebihi batas 1 MB WhatsApp".into())
 }
 
 /// Ekstrak audio video ke OGG Opus (format yang dipakai sound sticker WhatsApp).
@@ -408,6 +533,8 @@ async fn send_sticker(
     webp_bytes: Vec<u8>,
     is_animated: bool,
     sound: Option<SoundStickerAudio>,
+    width: u32,
+    height: u32,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let upload = ctx
         .client
@@ -423,8 +550,8 @@ async fn send_sticker(
     sticker.file_length = Some(upload.file_length);
     sticker.media_key_timestamp = Some(upload.media_key_timestamp);
     sticker.mimetype = Some("image/webp".to_string());
-    sticker.height = Some(512);
-    sticker.width = Some(512);
+    sticker.height = Some(height);
+    sticker.width = Some(width);
     if is_animated {
         sticker.is_animated = Some(true);
     }
@@ -518,32 +645,47 @@ impl Command for Sticker {
                         top_opt.as_deref(),
                         bot_opt.as_deref(),
                     )?;
-                    send_sticker(ctx, webp_bytes, false, None).await?;
+                    send_sticker(ctx, webp_bytes, false, None, 512, 512).await?;
                 }
                 MediaTarget::Video(vid) => {
-                    if vid.seconds.unwrap_or(0) > 10 {
-                        ctx.reply_quoting("❌ Durasi video maksimal 10 detik untuk stiker.").await?;
-                        return Ok(());
-                    }
                     let video_bytes = ctx
                         .client
                         .download(vid, DownloadLimits::default())
                         .await?;
-                    let webp_bytes = convert_video_to_animated_webp(&video_bytes)?;
+                    let fallback = VideoMeta {
+                        duration: vid.seconds.unwrap_or(4) as f64,
+                        width: 512,
+                        height: 512,
+                    };
+                    let meta = probe_video_meta(&video_bytes).unwrap_or(fallback);
+                    if meta.duration.is_finite() && meta.duration > 10.5 {
+                        ctx.reply_quoting("❌ Durasi video maksimal 10 detik untuk stiker.").await?;
+                        return Ok(());
+                    }
+                    let sticker = convert_video_to_animated_webp(&video_bytes, meta)?;
+                    let sound_secs = sticker.seconds.clamp(1, 10);
 
                     let sound = if mute {
                         None
                     } else {
-                        match extract_audio_ogg(&video_bytes, 4) {
+                        match extract_audio_ogg(&video_bytes, sound_secs) {
                             Ok(bytes) => Some(SoundStickerAudio {
                                 bytes,
-                                seconds: vid.seconds.unwrap_or(4).clamp(1, 4),
+                                seconds: sound_secs,
                             }),
                             Err(_) => None,
                         }
                     };
 
-                    send_sticker(ctx, webp_bytes, true, sound).await?;
+                    send_sticker(
+                        ctx,
+                        sticker.bytes,
+                        true,
+                        sound,
+                        sticker.width,
+                        sticker.height,
+                    )
+                    .await?;
                 }
             }
 
@@ -598,5 +740,15 @@ mod tests {
         let message = build_sticker_message(wa::message::StickerMessage::default(), None);
         assert!(message.sticker_message.is_set());
         assert!(!message.audio_sticker_message.is_set());
+    }
+
+    #[test]
+    fn sticker_target_keeps_near_square_aspect_and_crops_far_aspect() {
+        assert_eq!(sticker_target_dimensions(512, 512), (512, 512, true));
+        assert_eq!(sticker_target_dimensions(900, 800), (512, 455, true));
+        assert_eq!(sticker_target_dimensions(600, 800), (384, 512, true));
+        // 16:9 terlalu jauh dari 1:1 -> crop kotak tanpa padding hitam.
+        assert_eq!(sticker_target_dimensions(1280, 720), (512, 512, false));
+        assert_eq!(sticker_target_dimensions(720, 1280), (512, 512, false));
     }
 }
