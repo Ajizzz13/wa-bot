@@ -64,13 +64,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install musl-tools + C/C++ toolchain
+      - name: Install musl-tools + Zig C/C++ cross toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends musl-tools musl-dev g++ make nasm
-          echo "CC=musl-gcc" >> "$GITHUB_ENV"
-          echo "CXX=g++" >> "$GITHUB_ENV"
-          echo "AR=ar" >> "$GITHUB_ENV"
+          sudo apt-get install -y --no-install-recommends musl-tools musl-dev make nasm xz-utils
+          mkdir -p /opt/zig
+          curl -L --retry 3 --connect-timeout 30 -fSL https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz -o /tmp/zig.tar.xz
+          tar -xJf /tmp/zig.tar.xz -C /opt/zig --strip-components=1
+          echo "/opt/zig" >> "$GITHUB_PATH"
+          printf '%s\n' '#!/usr/bin/env bash' 'exec /opt/zig/zig cc -target x86_64-linux-musl "$@"' > /tmp/x86_64-linux-musl-gcc
+          printf '%s\n' '#!/usr/bin/env bash' 'exec /opt/zig/zig c++ -target x86_64-linux-musl "$@"' > /tmp/x86_64-linux-musl-g++
+          chmod +x /tmp/x86_64-linux-musl-gcc /tmp/x86_64-linux-musl-g++
+          echo "/tmp" >> "$GITHUB_PATH"
+          echo "CC_x86_64_unknown_linux_musl=x86_64-linux-musl-gcc" >> "$GITHUB_ENV"
+          echo "CXX_x86_64_unknown_linux_musl=x86_64-linux-musl-g++" >> "$GITHUB_ENV"
+          echo "AR_x86_64_unknown_linux_musl=ar" >> "$GITHUB_ENV"
+          x86_64-linux-musl-gcc --version | head -1
+          x86_64-linux-musl-g++ --version | head -1
 
       - name: Install Rust nightly
         uses: dtolnay/rust-toolchain@nightly
