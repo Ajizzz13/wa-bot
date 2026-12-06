@@ -407,7 +407,7 @@ impl Command for Sticker {
                     // Kontainer WhatsApp tidak selalu punya mvhd.duration yang valid;
                     // metadata pesan biasanya lebih akurat untuk durasi.
                     if let Some(s) = wa_seconds.filter(|s| *s > 0) {
-                        info.seconds = (*s).clamp(1, 60);
+                        info.seconds = s.clamp(1, 60);
                     }
                     eprintln!("[StickerVideo] info: {}s {}x{} audio={}", info.seconds, info.width, info.height, info.has_audio);
                     if info.seconds > 10 {
