@@ -173,8 +173,10 @@ pub fn convert(video_bytes: &[u8], info: VideoInfo) -> VResult<VideoSticker> {
     let step = (src_fps / TARGET_FPS as f64).round().max(1.0) as usize;
 
     let mut decoder = Decoder::new().map_err(|e| format!("gagal init decoder H.264: {e}"))?;
+    // OpenH264 sering error di NAL awal/frame korup; docs menyebutnya
+    // non-fatal, lanjut saja sampai ada frame yang keluar.
     for nal in openh264::nal_units(&headers) {
-        let _ = decoder.decode(nal).map_err(|e| format!("decode header gagal: {e}"))?;
+        let _ = decoder.decode(nal);
     }
 
     let mut frames: Vec<(RgbaImage, i32)> = Vec::with_capacity(limit_frames);
@@ -206,8 +208,14 @@ pub fn convert(video_bytes: &[u8], info: VideoInfo) -> VResult<VideoSticker> {
             if frames.len() >= limit_frames {
                 break;
             }
-            if let Some(yuv) = decoder.decode(nal).map_err(|e| format!("decode gagal: {e}"))? {
-                push_yuv(&yuv, &mut frames)?;
+            match decoder.decode(nal) {
+                Ok(Some(yuv)) => push_yuv(&yuv, &mut frames)?,
+                Ok(None) => {}
+                Err(e) => {
+                    // Decode error non-fatal (mis. NAL pertama/frame rusak):
+                    // teruskan sampai dapat frame, jangan gagalkan semua stiker.
+                    eprintln!("OpenH264 decode warning: {e}");
+                }
             }
         }
         if frames.len() >= limit_frames {
@@ -216,14 +224,13 @@ pub fn convert(video_bytes: &[u8], info: VideoInfo) -> VResult<VideoSticker> {
     }
 
     if frames.len() < limit_frames {
-        for yuv in decoder
-            .flush_remaining()
-            .map_err(|e| format!("flush decoder gagal: {e}"))?
-        {
-            if frames.len() >= limit_frames {
-                break;
+        if let Ok(remaining) = decoder.flush_remaining() {
+            for yuv in remaining {
+                if frames.len() >= limit_frames {
+                    break;
+                }
+                push_yuv(&yuv, &mut frames)?;
             }
-            push_yuv(&yuv, &mut frames)?;
         }
     }
 
