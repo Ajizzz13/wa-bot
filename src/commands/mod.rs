@@ -589,11 +589,16 @@ impl CommandRegistry {
             }
         }
 
-        // Jika bukan command "/", cek apakah merupakan jawaban / input game aktif
-        if !text.starts_with('/') {
-            return games::handle_game_input(ctx, &self.bot_ctx, text).await;
+        // Cek input game lebih dulu, termasuk aksi malam yang diawali "/"
+        // seperti `/cek 4` atau `/kill<1>`. Kalau bukan input game, baru
+        // lanjut ke dispatcher command biasa.
+        if games::handle_game_input(ctx, &self.bot_ctx, &text).await {
+            return true;
         }
 
+        if !text.starts_with('/') {
+            return false;
+        }
 
         let (cmd_trigger, args) = match text.split_once(' ') {
             Some((c, a)) => (c.trim(), a.trim()),

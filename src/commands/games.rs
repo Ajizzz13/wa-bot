@@ -1333,6 +1333,16 @@ pub async fn handle_game_input(ctx: &MessageContext, bot: &BotContext, text: &st
 
 async fn handle_dm_game_input(ctx: &MessageContext, bot: &BotContext, trimmed: &str) -> bool {
     let (player_id, _) = resolve_player(ctx).await;
+    // Identifier bisa berubah antara saat join (LID/PN) dan saat kirim aksi.
+    // Kumpulkan semua alias yang diketahui agar lookup pemain tetap cocok.
+    let mut player_ids = vec![player_id.clone(), ctx.info.source.sender.user_base().to_string()];
+    if let Ok(Some(entry)) = ctx.client.get_lid_pn_entry(&ctx.info.source.sender).await {
+        player_ids.push(entry.lid.to_string());
+        player_ids.push(entry.phone_number.to_string());
+    }
+    player_ids.retain(|id| !id.is_empty());
+    player_ids.dedup();
+
     let lower = trimmed.to_lowercase();
 
     // 1. Suit PvP choice via DM
@@ -1414,12 +1424,17 @@ async fn handle_dm_game_input(ctx: &MessageContext, bot: &BotContext, trimmed: &
                 let mut wws = bot.games.ww_sessions.write().unwrap();
                 let mut res = None;
                 for (_, s) in wws.iter_mut() {
-                    if s.phase != WwPhase::Night {
-                        continue;
-                    }
-                    let Some(me) = s.players.iter().find(|p| p.id == player_id && p.alive) else {
+                    let Some(me) = s
+                        .players
+                        .iter()
+                        .find(|p| p.alive && player_ids.iter().any(|id| id == &p.id))
+                    else {
                         continue;
                     };
+                    if s.phase != WwPhase::Night {
+                        res = Some(WwNightOutcome::Reply("Saat ini bukan fase malam.".to_string()));
+                        break;
+                    }
                     if idx >= s.players.len() || !s.players[idx].alive {
                         res = Some(WwNightOutcome::Reply("Target tidak valid atau sudah gugur.".to_string()));
                         break;
@@ -2480,7 +2495,7 @@ mod tests {
         // Werewolf / kill
         for input in [
             "kill 3", "kill 4", "kill 1", "kill<2>", "kill (1)", "kill nomor 1", "kill2",
-            "bunuh 2", "BUNUH<3>", "/kill 4",
+            "bunuh 2", "BUNUH<3>", "/kill 4", "/cek 4", "/lindung<1>",
         ] {
             assert!(parse_ww_night_action(input).is_some(), "gagal parse: {input}");
         }
