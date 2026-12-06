@@ -90,7 +90,7 @@ pub fn inspect(video_bytes: &[u8]) -> VResult<VideoInfo> {
         }
     }
     let seconds = if duration.is_finite() && duration > 0.2 {
-        duration.max(0.5).round() as u32
+        duration.max(0.5).round().min(60.0) as u32
     } else {
         4
     };
@@ -169,8 +169,20 @@ pub fn convert(video_bytes: &[u8], info: VideoInfo) -> VResult<VideoSticker> {
         (track.track_id(), reader.sample_count(track.track_id()), headers)
     };
     let sample_count = sample_count.map_err(|e| format!("gagal menghitung sample: {e}"))?;
-    let src_fps = sample_count as f64 / seconds.max(1) as f64;
-    let step = (src_fps / TARGET_FPS as f64).round().max(1.0) as usize;
+    // Estimasi fps sumber dari durasi track (bukan durasi pesan WA yang bisa meleset).
+    let track_secs = reader
+        .tracks()
+        .get(&track_id)
+        .map(|t| t.duration().as_secs_f64())
+        .filter(|s| *s > 0.2)
+        .unwrap_or(seconds as f64);
+    let src_fps = sample_count as f64 / track_secs.max(0.2);
+    let mut step = (src_fps / TARGET_FPS as f64).round().max(1.0) as usize;
+    // Jika durasi track tidak masuk akal, jatuh ke setiap frame.
+    if !src_fps.is_finite() || src_fps < 1.0 || src_fps > 240.0 {
+        step = 1;
+    }
+    eprintln!("[StickerVideo] track={track_id} samples={sample_count} track_secs={track_secs:.2} src_fps={src_fps:.1} step={step}");
 
     let mut decoder = Decoder::new().map_err(|e| format!("gagal init decoder H.264: {e}"))?;
     // OpenH264 sering error di NAL awal/frame korup; docs menyebutnya
@@ -237,6 +249,7 @@ pub fn convert(video_bytes: &[u8], info: VideoInfo) -> VResult<VideoSticker> {
     if frames.is_empty() {
         return Err("tidak ada frame video yang berhasil di-decode".to_string());
     }
+    eprintln!("[StickerVideo] decoded frames={} (limit {limit_frames})", frames.len());
 
     for quality in [45.0f32, 55.0, 62.0, 68.0] {
         let mut config = WebPConfig::new().map_err(|_| "gagal init WebPConfig".to_string())?;
@@ -365,7 +378,10 @@ pub fn audio(video_bytes: &[u8], max_seconds: u32) -> VResult<SoundAudio> {
         }
         let decoded = match decoder.decode(&packet) {
             Ok(d) => d,
-            Err(symphonia::core::errors::Error::DecodeError(_)) => continue,
+            Err(symphonia::core::errors::Error::DecodeError(e)) => {
+                eprintln!("[StickerVideo] AAC decode warning: {e}");
+                continue;
+            }
             Err(e) => return Err(format!("decode AAC gagal: {e}")),
         };
         let mut planes: Vec<Vec<f32>> = Vec::new();
@@ -389,6 +405,7 @@ pub fn audio(video_bytes: &[u8], max_seconds: u32) -> VResult<SoundAudio> {
         }
     }
 
+    eprintln!("[StickerVideo] audio packets decoded samples={} rate={src_rate}", mono.len());
     if mono.is_empty() {
         return Err("audio tidak mengandung sample".to_string());
     }

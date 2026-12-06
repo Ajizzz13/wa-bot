@@ -83,7 +83,11 @@ fn parse_text_params(args: &str) -> (Option<String>, Option<String>) {
 
 enum MediaTarget<'a> {
     Image(&'a wa::message::ImageMessage),
-    Video(&'a wa::message::VideoMessage),
+    Video(&'a wa::message::VideoMessage, Option<u32>),
+}
+
+fn video_seconds(vid: &wa::message::VideoMessage) -> Option<u32> {
+    vid.seconds.filter(|s| *s > 0)
 }
 
 fn extract_media_target(msg: &wa::Message) -> Option<MediaTarget<'_>> {
@@ -93,7 +97,7 @@ fn extract_media_target(msg: &wa::Message) -> Option<MediaTarget<'_>> {
         return Some(MediaTarget::Image(img));
     }
     if let Some(vid) = base.video_message.as_option() {
-        return Some(MediaTarget::Video(vid));
+        return Some(MediaTarget::Video(vid, video_seconds(vid)));
     }
 
     // 2. Quoted message in extended_text_message (reply command)
@@ -105,7 +109,7 @@ fn extract_media_target(msg: &wa::Message) -> Option<MediaTarget<'_>> {
                     return Some(MediaTarget::Image(img));
                 }
                 if let Some(vid) = q_base.video_message.as_option() {
-                    return Some(MediaTarget::Video(vid));
+                    return Some(MediaTarget::Video(vid, video_seconds(vid)));
                 }
             }
         }
@@ -120,7 +124,7 @@ fn extract_media_target(msg: &wa::Message) -> Option<MediaTarget<'_>> {
                     return Some(MediaTarget::Image(q_img));
                 }
                 if let Some(q_vid) = q_base.video_message.as_option() {
-                    return Some(MediaTarget::Video(q_vid));
+                    return Some(MediaTarget::Video(q_vid, video_seconds(q_vid)));
                 }
             }
         }
@@ -133,7 +137,7 @@ fn extract_media_target(msg: &wa::Message) -> Option<MediaTarget<'_>> {
                     return Some(MediaTarget::Image(q_img));
                 }
                 if let Some(q_vid) = q_base.video_message.as_option() {
-                    return Some(MediaTarget::Video(q_vid));
+                    return Some(MediaTarget::Video(q_vid, video_seconds(q_vid)));
                 }
             }
         }
@@ -392,14 +396,20 @@ impl Command for Sticker {
                     )?;
                     send_sticker(ctx, webp_bytes, false, None, 512, 512).await?;
                 }
-                MediaTarget::Video(vid) => {
+                MediaTarget::Video(vid, wa_seconds) => {
                     let video_bytes = ctx
                         .client
                         .download(vid, DownloadLimits::default())
                         .await?;
-                    let info = sticker_video::inspect(&video_bytes).map_err(|e| {
+                    let mut info = sticker_video::inspect(&video_bytes).map_err(|e| {
                         Box::<dyn std::error::Error + Send + Sync>::from(e)
                     })?;
+                    // Kontainer WhatsApp tidak selalu punya mvhd.duration yang valid;
+                    // metadata pesan biasanya lebih akurat untuk durasi.
+                    if let Some(s) = wa_seconds.filter(|s| *s > 0) {
+                        info.seconds = (*s).clamp(1, 60);
+                    }
+                    eprintln!("[StickerVideo] info: {}s {}x{} audio={}", info.seconds, info.width, info.height, info.has_audio);
                     if info.seconds > 10 {
                         ctx.reply_quoting("❌ Durasi video maksimal 10 detik untuk stiker.").await?;
                         return Ok(());
