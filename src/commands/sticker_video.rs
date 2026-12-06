@@ -13,11 +13,12 @@ use openh264::decoder::{DecodedYUV, Decoder};
 use openh264::formats::YUVSource;
 use opus::{Application, Channels, Encoder as OpusEncoder};
 use symphonia::core::codecs::audio::well_known::CODEC_ID_AAC;
-use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
+use symphonia::core::codecs::audio::AudioDecoderOptions;
+
 use symphonia::core::formats::{FormatOptions, FormatReader};
 use symphonia::core::io::{MediaSource, MediaSourceStream, ReadOnlySource};
 use symphonia::core::meta::MetadataOptions;
-use symphonia::core::probe::Hint;
+use symphonia::core::formats::probe::Hint;
 use webp::{AnimEncoder, AnimFrame, WebPConfig};
 
 const MAX_WEBP_BYTES: usize = 1024 * 1024;
@@ -239,7 +240,7 @@ pub fn convert(video_bytes: &[u8], info: VideoInfo) -> VResult<VideoSticker> {
         for (img, ts) in &frames {
             encoder.add_frame(AnimFrame::from_rgba(img.as_raw(), tw, th, *ts));
         }
-        let encoded = encoder.try_encode().map_err(|e| format!("encode WebP gagal: {e}"))?;
+        let encoded = encoder.try_encode().map_err(|e| format!("encode WebP gagal: {e:?}"))?;
         let bytes = encoded.to_vec();
         if bytes.len() <= MAX_WEBP_BYTES {
             return Ok(VideoSticker {
@@ -298,53 +299,50 @@ pub fn audio(video_bytes: &[u8], max_seconds: u32) -> VResult<SoundAudio> {
     let mss = MediaSourceStream::new(source, Default::default());
     let mut hint = Hint::new();
     hint.with_extension("mp4");
-    let mut probed = symphonia::default::get_probe()
-        .format(
+    let mut format = symphonia::default::get_probe()
+        .probe(
             &hint,
             mss,
-            &FormatOptions::default(),
-            &MetadataOptions::default(),
+            FormatOptions::default(),
+            MetadataOptions::default(),
         )
         .map_err(|e| format!("gagal probe audio: {e}"))?;
 
-    let track_id = {
-        let track = probed
-            .format
-            .tracks()
-            .iter()
-            .find(|t| {
-                t.codec_params.codec == CODEC_ID_AAC
-                    || (t.codec_params.codec != CODEC_TYPE_NULL
-                        && t.codec_params.channels.is_some())
-            })
-            .ok_or_else(|| "track audio tidak ditemukan".to_string())?;
-        track.id
-    };
-    let src_rate = probed
-        .format
+    // Pilih track audio AAC; fallback ke track audio pertama yang valid.
+    let audio_track = format
         .tracks()
         .iter()
-        .find(|t| t.id == track_id)
-        .and_then(|t| t.codec_params.sample_rate)
-        .unwrap_or(44_100);
-
-    let mut decoder = symphonia::default::get_codecs()
-        .make(
-            &probed
-                .format
+        .find(|t| {
+            t.codec_params
+                .as_ref()
+                .and_then(|c| c.audio())
+                .map(|a| a.codec == CODEC_ID_AAC)
+                .unwrap_or(false)
+        })
+        .or_else(|| {
+            format
                 .tracks()
                 .iter()
-                .find(|t| t.id == track_id)
-                .unwrap()
-                .codec_params,
-            &DecoderOptions::default(),
-        )
+                .find(|t| t.codec_params.as_ref().map(|c| c.is_audio()).unwrap_or(false))
+        })
+        .ok_or_else(|| "track audio tidak ditemukan".to_string())?;
+    let track_id = audio_track.id;
+    let audio_params = audio_track
+        .codec_params
+        .as_ref()
+        .and_then(|c| c.audio())
+        .ok_or_else(|| "parameter audio tidak valid".to_string())?
+        .clone();
+    let src_rate = audio_params.sample_rate.unwrap_or(44_100);
+
+    let mut decoder = symphonia::default::get_codecs()
+        .make_audio_decoder(&audio_params, &AudioDecoderOptions::default())
         .map_err(|e| format!("gagal init decoder AAC: {e}"))?;
 
     let mut mono = Vec::<f32>::new();
     let limit = (max_seconds.max(1) as usize) * OPUS_RATE as usize;
     loop {
-        let packet = match probed.format.next_packet() {
+        let packet = match format.next_packet() {
             Ok(p) => p,
             Err(e) => {
                 let msg = e.to_string().to_lowercase();
