@@ -628,7 +628,7 @@ impl CommandRegistry {
                 } else {
                     sender_user.to_string()
                 };
-                let decision = bot.rate_limiter.check(&key, Instant::now());
+                let decision = self.bot_ctx.rate_limiter.check(&key, Instant::now());
                 if !owner && decision != rate_limit::Decision::Allow {
                     eprintln!("[RATE] {key} {decision:?}");
                     return true;
