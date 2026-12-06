@@ -343,7 +343,8 @@ pub fn audio(video_bytes: &[u8], max_seconds: u32) -> VResult<SoundAudio> {
     let limit = (max_seconds.max(1) as usize) * OPUS_RATE as usize;
     loop {
         let packet = match format.next_packet() {
-            Ok(p) => p,
+            Ok(Some(p)) => p,
+            Ok(None) => break,
             Err(e) => {
                 let msg = e.to_string().to_lowercase();
                 if msg.contains("end of stream") || msg.contains("unexpected eof") {
