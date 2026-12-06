@@ -419,18 +419,21 @@ impl Command for Sticker {
                     })?;
                     let sound_secs = sticker.seconds.clamp(1, 10);
 
+                    sticker_video::dbg("sticker: convert done, audio next");
                     let sound = if mute || !info.has_audio {
                         None
                     } else {
                         match sticker_video::audio(&video_bytes, sound_secs) {
                             Ok(audio) => Some(audio),
                             Err(e) => {
+                                sticker_video::dbg(&format!("audio failed: {e}"));
                                 eprintln!("gagal membuat audio stiker: {e}");
                                 None
                             }
                         }
                     };
 
+                    sticker_video::dbg("sticker: sending");
                     send_sticker(
                         ctx,
                         sticker.bytes,
@@ -440,6 +443,7 @@ impl Command for Sticker {
                         sticker.height,
                     )
                     .await?;
+                    sticker_video::dbg("sticker: sent");
                 }
             }
 

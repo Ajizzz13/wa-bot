@@ -150,12 +150,12 @@ fn frame_image(yuv: &DecodedYUV<'_>, tw: u32, th: u32, keep_aspect: bool) -> VRe
     let src = RgbaImage::from_raw(sw as u32, sh as u32, rgba)
         .ok_or_else(|| "ukuran frame decode tidak valid".to_string())?;
     if keep_aspect {
-        Ok(resize(&src, tw, th, FilterType::Lanczos3))
+        Ok(resize(&src, tw, th, FilterType::Triangle))
     } else {
         let scale = (tw as f64 / sw as f64).max(th as f64 / sh as f64);
         let nw = ((sw as f64 * scale).round() as u32).max(tw);
         let nh = ((sh as f64 * scale).round() as u32).max(th);
-        let cover = resize(&src, nw, nh, FilterType::Lanczos3);
+        let cover = resize(&src, nw, nh, FilterType::Triangle);
         let x = (nw - tw) / 2;
         let y = (nh - th) / 2;
         Ok(crop_imm(&cover, x, y, tw, th).to_image())
@@ -326,7 +326,7 @@ pub fn convert(video_bytes: &[u8], info: VideoInfo) -> VResult<VideoSticker> {
     for quality in [45.0f32, 55.0, 62.0, 68.0] {
         let mut config = WebPConfig::new().map_err(|_| "gagal init WebPConfig".to_string())?;
         config.quality = quality;
-        config.method = 6;
+        config.method = 4;
         let mut encoder = AnimEncoder::new(tw, th, &config);
         encoder.set_loop_count(0);
         for (img, ts) in &frames {
@@ -388,6 +388,7 @@ fn opus_tags() -> Vec<u8> {
 
 /// Decode AAC dengan symphonia, encode Opus, lalu mux OGG dengan crate `ogg`.
 pub fn audio(video_bytes: &[u8], max_seconds: u32) -> VResult<SoundAudio> {
+    dbg(&format!("audio start bytes={} max={max_seconds}s", video_bytes.len()));
     let source = Box::new(ReadOnlySource::new(Cursor::new(video_bytes))) as Box<dyn MediaSource>;
     let mss = MediaSourceStream::new(source, Default::default());
     let mut hint = Hint::new();
@@ -400,6 +401,7 @@ pub fn audio(video_bytes: &[u8], max_seconds: u32) -> VResult<SoundAudio> {
             MetadataOptions::default(),
         )
         .map_err(|e| format!("gagal probe audio: {e}"))?;
+    dbg("audio probed");
 
     // Pilih track audio AAC; fallback ke track audio pertama yang valid.
     let audio_track = format
@@ -427,22 +429,38 @@ pub fn audio(video_bytes: &[u8], max_seconds: u32) -> VResult<SoundAudio> {
         .ok_or_else(|| "parameter audio tidak valid".to_string())?
         .clone();
     let src_rate = audio_params.sample_rate.unwrap_or(44_100);
+    dbg(&format!("audio track={track_id} rate={src_rate}"));
 
     let mut decoder = symphonia::default::get_codecs()
         .make_audio_decoder(&audio_params, &AudioDecoderOptions::default())
         .map_err(|e| format!("gagal init decoder AAC: {e}"))?;
+    dbg("audio decoder ready");
 
     let mut mono = Vec::<f32>::new();
     let limit = (max_seconds.max(1) as usize) * OPUS_RATE as usize;
+    let mut iters = 0usize;
     loop {
+        iters += 1;
+        if iters > 200_000 {
+            dbg(&format!("audio packet cap reached iters={iters} samples={}", mono.len()));
+            break;
+        }
+        if iters % 5000 == 0 {
+            dbg(&format!("audio packets loop iters={iters} samples={}", mono.len()));
+        }
         let packet = match format.next_packet() {
             Ok(Some(p)) => p,
-            Ok(None) => break,
+            Ok(None) => {
+                dbg(&format!("audio next_packet None iters={iters}"));
+                break;
+            }
             Err(e) => {
                 let msg = e.to_string().to_lowercase();
                 if msg.contains("end of stream") || msg.contains("unexpected eof") {
+                    dbg(&format!("audio packet loop end err={e} iters={iters}"));
                     break;
                 }
+                dbg(&format!("audio packet err={e} iters={iters}"));
                 return Err(format!("gagal membaca packet audio: {e}"));
             }
         };
