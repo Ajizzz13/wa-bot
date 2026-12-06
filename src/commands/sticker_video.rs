@@ -1,25 +1,20 @@
 //! Video-sticker pipeline tanpa ffmpeg/ffprobe.
 //!
 //! mp4 (demux) -> openh264 (decode) -> image (resize) -> webp (anim)
-//! symphonia (AAC decode) -> opus -> ogg (sound sticker)
+//! fdk-aac (AAC termasuk HE-AAC) -> opus -> ogg (sound sticker)
 
 use std::io::Cursor;
 
 use image::imageops::{crop_imm, resize, FilterType};
 use image::RgbaImage;
 use mp4::{Mp4Reader, TrackType};
+use fdk_aac::dec::{Decoder as FdkDecoder, DecoderError, Transport};
 use ogg::writing::{PacketWriteEndInfo, PacketWriter};
 use openh264::decoder::{DecodedYUV, Decoder, DecoderConfig, Flush};
 use openh264::OpenH264API;
 use openh264::formats::YUVSource;
 use opus::{Application, Channels, Encoder as OpusEncoder};
-use symphonia::core::codecs::audio::well_known::CODEC_ID_AAC;
-use symphonia::core::codecs::audio::AudioDecoderOptions;
 
-use symphonia::core::formats::FormatOptions;
-use symphonia::core::io::{MediaSource, MediaSourceStream, ReadOnlySource};
-use symphonia::core::meta::MetadataOptions;
-use symphonia::core::formats::probe::Hint;
 use webp::{AnimEncoder, AnimFrame, WebPConfig};
 
 const MAX_WEBP_BYTES: usize = 1024 * 1024;
@@ -386,129 +381,123 @@ fn opus_tags() -> Vec<u8> {
     p
 }
 
-/// Decode AAC dengan symphonia, encode Opus, lalu mux OGG dengan crate `ogg`.
+/// Decode AAC (termasuk HE-AAC) dengan FDK AAC, encode Opus, lalu mux OGG.
+///
+/// Sample diambil langsung dari track audio MP4; ASC di-rebuild dari
+/// field esds (profile/freq_index/chan_conf) karena crate `mp4` tidak
+/// menyimpan byte ASC mentah.
 pub fn audio(video_bytes: &[u8], max_seconds: u32) -> VResult<SoundAudio> {
     dbg(&format!("audio start bytes={} max={max_seconds}s", video_bytes.len()));
-    let source = Box::new(ReadOnlySource::new(Cursor::new(video_bytes))) as Box<dyn MediaSource>;
-    let mss = MediaSourceStream::new(source, Default::default());
-    let mut hint = Hint::new();
-    hint.with_extension("mp4");
-    let mut format = symphonia::default::get_probe()
-        .probe(
-            &hint,
-            mss,
-            FormatOptions::default(),
-            MetadataOptions::default(),
-        )
-        .map_err(|e| format!("gagal probe audio: {e}"))?;
-    dbg("audio probed");
+    let mut reader = Mp4Reader::read_header(Cursor::new(video_bytes), video_bytes.len() as u64)
+        .map_err(|e| format!("gagal membaca MP4 (audio): {e}"))?;
 
-    // Pilih track audio AAC; fallback ke track audio pertama yang valid.
-    let audio_track = format
-        .tracks()
-        .iter()
-        .find(|t| {
-            t.codec_params
-                .as_ref()
-                .and_then(|c| c.audio())
-                .map(|a| a.codec == CODEC_ID_AAC)
-                .unwrap_or(false)
-        })
-        .or_else(|| {
-            format
-                .tracks()
-                .iter()
-                .find(|t| t.codec_params.as_ref().map(|c| c.is_audio()).unwrap_or(false))
-        })
-        .ok_or_else(|| "track audio tidak ditemukan".to_string())?;
-    let track_id = audio_track.id;
-    let audio_params = audio_track
-        .codec_params
-        .as_ref()
-        .and_then(|c| c.audio())
-        .ok_or_else(|| "parameter audio tidak valid".to_string())?
-        .clone();
-    let src_rate = audio_params.sample_rate.unwrap_or(44_100);
-    dbg(&format!("audio track={track_id} rate={src_rate}"));
+    let (track_id, asc, sample_count) = {
+        let track = reader
+            .tracks()
+            .values()
+            .find(|t| matches!(t.track_type(), Ok(TrackType::Audio)))
+            .ok_or_else(|| "track audio tidak ditemukan".to_string())?;
+        let tid = track.track_id();
+        let mp4a = track
+            .trak
+            .mdia
+            .minf
+            .stbl
+            .stsd
+            .mp4a
+            .as_ref()
+            .ok_or_else(|| "konfigurasi mp4a tidak ditemukan".to_string())?;
+        let dec = &mp4a
+            .esds
+            .as_ref()
+            .ok_or_else(|| "esds tidak ditemukan".to_string())?
+            .es_desc
+            .dec_config
+            .dec_specific;
+        if dec.profile >= 32 {
+            return Err(format!("profile AAC tidak didukung: {}", dec.profile));
+        }
+        let asc = vec![
+            (dec.profile << 3) | (dec.freq_index >> 1),
+            (dec.freq_index << 7) | (dec.chan_conf << 3),
+        ];
+        dbg(&format!(
+            "audio track={tid} profile={} freq_index={} chan={} asc={asc:02x?}",
+            dec.profile, dec.freq_index, dec.chan_conf
+        ));
+        let count = reader
+            .sample_count(tid)
+            .map_err(|e| format!("gagal menghitung sample audio: {e}"))?;
+        (tid, asc, count)
+    };
 
-    let mut decoder = symphonia::default::get_codecs()
-        .make_audio_decoder(&audio_params, &AudioDecoderOptions::default())
-        .map_err(|e| format!("gagal init decoder AAC: {e}"))?;
-    dbg("audio decoder ready");
+    let mut decoder = FdkDecoder::new(Transport::Raw);
+    let _ = decoder.set_max_output_channels(2);
+    decoder
+        .config_raw(&asc)
+        .map_err(|e| format!("FDK config gagal: {e}"))?;
+    dbg("audio fdk ready");
 
     let mut mono = Vec::<f32>::new();
-    let limit = (max_seconds.max(1) as usize) * OPUS_RATE as usize;
-    let mut iters = 0usize;
-    loop {
-        iters += 1;
-        if iters > 200_000 {
-            dbg(&format!("audio packet cap reached iters={iters} samples={}", mono.len()));
+    let mut out_rate: u32 = 44_100;
+    let mut pcm = vec![0i16; 16_384];
+    let limit = (max_seconds.max(1) as usize) * 96_000;
+    'outer: for id in 1..=sample_count {
+        let sample = reader
+            .read_sample(track_id, id)
+            .map_err(|e| format!("gagal membaca sample audio {id}: {e}"))?
+            .ok_or_else(|| format!("sample audio {id} kosong"))?;
+        if let Err(e) = decoder.fill(&sample.bytes[..]) {
+            dbg(&format!("audio fill error sample {id}: {e}"));
             break;
         }
-        if iters % 5000 == 0 {
-            dbg(&format!("audio packets loop iters={iters} samples={}", mono.len()));
-        }
-        let packet = match format.next_packet() {
-            Ok(Some(p)) => p,
-            Ok(None) => {
-                dbg(&format!("audio next_packet None iters={iters}"));
-                break;
-            }
-            Err(e) => {
-                let msg = e.to_string().to_lowercase();
-                if msg.contains("end of stream") || msg.contains("unexpected eof") {
-                    dbg(&format!("audio packet loop end err={e} iters={iters}"));
+        loop {
+            match decoder.decode_frame(&mut pcm) {
+                Ok(()) => {
+                    let info = decoder.stream_info();
+                    if info.sampleRate > 0 {
+                        out_rate = info.sampleRate as u32;
+                    }
+                    let frames = info.frameSize as usize;
+                    let ch = (info.numChannels as usize).max(1);
+                    let take = (frames * ch).min(pcm.len());
+                    for f in 0..frames {
+                        if f * ch >= take {
+                            break;
+                        }
+                        let mut sum = 0f32;
+                        for c in 0..ch {
+                            sum += pcm[f * ch + c] as f32 / 32_768.0;
+                        }
+                        mono.push(sum / ch as f32);
+                    }
+                    if mono.len() >= (max_seconds.max(1) as usize) * out_rate as usize {
+                        break 'outer;
+                    }
+                    if mono.len() >= limit {
+                        break 'outer;
+                    }
+                }
+                Err(e) if e == DecoderError::NOT_ENOUGH_BITS => break,
+                Err(e) => {
+                    dbg(&format!("audio decode_frame error sample {id}: {e}"));
                     break;
                 }
-                dbg(&format!("audio packet err={e} iters={iters}"));
-                return Err(format!("gagal membaca packet audio: {e}"));
             }
-        };
-        if packet.track_id != track_id {
-            continue;
-        }
-        let decoded = match decoder.decode(&packet) {
-            Ok(d) => d,
-            Err(symphonia::core::errors::Error::DecodeError(e)) => {
-                dbg(&format!("AAC decode warning packet: {e}"));
-                continue;
-            }
-            Err(e) => return Err(format!("decode AAC gagal: {e}")),
-        };
-        let mut planes: Vec<Vec<f32>> = Vec::new();
-        decoded.copy_to_vecs_planar::<f32>(&mut planes);
-        if planes.is_empty() {
-            continue;
-        }
-        let frames = decoded.frames();
-        for i in 0..frames {
-            let mut sum = 0.0f32;
-            for plane in &planes {
-                sum += plane.get(i).copied().unwrap_or(0.0);
-            }
-            mono.push(sum / planes.len() as f32);
-            if mono.len() >= limit {
-                break;
-            }
-        }
-        if mono.len() >= limit {
-            break;
         }
     }
 
-    eprintln!("[StickerVideo] audio packets decoded samples={} rate={src_rate}", mono.len());
-    dbg(&format!("audio track={track_id} samples={} rate={src_rate}", mono.len()));
+    dbg(&format!("audio decoded samples={} rate={out_rate}", mono.len()));
     if mono.is_empty() {
         return Err("audio tidak mengandung sample".to_string());
     }
-    mono.truncate(limit);
-    let pcm = resample_linear(&mono, src_rate, OPUS_RATE);
-    let seconds = ((pcm.len() as u32) / OPUS_RATE).clamp(1, max_seconds.max(1));
+    let pcm48 = resample_linear(&mono, out_rate, OPUS_RATE);
+    let seconds = ((pcm48.len() as u32) / OPUS_RATE).clamp(1, max_seconds.max(1));
 
     let mut encoder =
         OpusEncoder::new(OPUS_RATE, Channels::Mono, Application::Audio).map_err(|e| format!("gagal init Opus: {e}"))?;
     let mut packets: Vec<Vec<u8>> = Vec::new();
-    for chunk in pcm.chunks(FRAME_SAMPLES) {
+    for chunk in pcm48.chunks(FRAME_SAMPLES) {
         let mut frame = [0f32; FRAME_SAMPLES];
         frame[..chunk.len()].copy_from_slice(chunk);
         let packet = encoder
@@ -530,9 +519,8 @@ pub fn audio(video_bytes: &[u8], max_seconds: u32) -> VResult<SoundAudio> {
         writer
             .write_packet(opus_tags(), serial, PacketWriteEndInfo::EndPage, 0)
             .map_err(|e| format!("gagal menulis OpusTags: {e}"))?;
-        let pkt_count = packets.len();
         let mut granule = 0u64;
-        let last = pkt_count - 1;
+        let last = packets.len() - 1;
         for (i, packet) in packets.into_iter().enumerate() {
             granule += FRAME_SAMPLES as u64;
             let info = if i == last {
