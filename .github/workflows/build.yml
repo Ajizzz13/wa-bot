@@ -70,7 +70,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends musl-tools musl-dev g++ make nasm
           echo "CC=musl-gcc" >> "$GITHUB_ENV"
           echo "CXX=g++" >> "$GITHUB_ENV"
-          echo "AR=musl-ar" >> "$GITHUB_ENV"
+          echo "AR=ar" >> "$GITHUB_ENV"
 
       - name: Install Rust nightly
         uses: dtolnay/rust-toolchain@nightly
