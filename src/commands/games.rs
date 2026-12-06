@@ -1402,12 +1402,9 @@ async fn handle_dm_game_input(ctx: &MessageContext, bot: &BotContext, trimmed: &
     }
 
     // 2. Werewolf night action via DM: "kill <no>", "lindung <no>", "cek <no>"
-    if let Some((act, arg)) = lower.split_once(' ') {
-        if matches!(act, "kill" | "bunuh" | "lindung" | "guard" | "cek" | "seer") {
-            let Ok(num) = arg.trim().parse::<usize>() else {
-                return false;
-            };
-            let idx = num.saturating_sub(1);
+    //    Format diterima: kill 2, kill2, kill<2>, kill (2), kill nomor 2, /lindung<1>, dll.
+    if let Some((act, num)) = parse_ww_night_action(trimmed) {
+        let idx = num - 1;
             enum WwNightOutcome {
                 Reply(String),
                 ResolveDay(WwSession),
@@ -1429,15 +1426,15 @@ async fn handle_dm_game_input(ctx: &MessageContext, bot: &BotContext, trimmed: &
                     }
                     let my_role = me.role;
                     match (act, my_role) {
-                        ("kill" | "bunuh", WwRole::Werewolf) => {
+                        ("kill", WwRole::Werewolf) => {
                             s.wolf_target = Some(idx);
                             let t_name = s.players[idx].name.clone();
                             let _ = t_name;
                         }
-                        ("lindung" | "guard", WwRole::Guardian) => {
+                        ("lindung", WwRole::Guardian) => {
                             s.guard_target = Some(idx);
                         }
-                        ("cek" | "seer", WwRole::Seer) => {
+                        ("cek", WwRole::Seer) => {
                             s.seer_done = true;
                             let t_name = s.players[idx].name.clone();
                             let t_role = s.players[idx].role.label();
@@ -1525,9 +1522,65 @@ async fn handle_dm_game_input(ctx: &MessageContext, bot: &BotContext, trimmed: &
                 None => {}
             }
         }
-    }
 
     false
+}
+
+// ─── Parser target aksi Werewolf ──────────────────────────────────────────────
+// Dimanfaatkan baik untuk aksi malam di DM maupun voting siang di grup.
+// Format yang diterima antara lain:
+//   "kill 2", "kill2", "kill<2>", "kill (2)", "kill nomor 2", "/lindung<1>",
+//   "Lindung1", "cek (3)", "vote no. 4".
+fn parse_ww_number(text: &str) -> Option<usize> {
+    let mut digits = String::new();
+    let mut started = false;
+    for c in text.chars() {
+        if c.is_ascii_digit() {
+            digits.push(c);
+            started = true;
+        } else if started {
+            break;
+        }
+    }
+    if !started {
+        return None;
+    }
+    digits.parse::<usize>().ok()
+}
+
+fn parse_ww_night_action(text: &str) -> Option<(&'static str, usize)> {
+    let s = text.trim().trim_start_matches('/').trim().to_ascii_lowercase();
+    const VERBS: &[(&str, &str)] = &[
+        ("bunuh", "kill"),
+        ("lindung", "lindung"),
+        ("guard", "lindung"),
+        ("seer", "cek"),
+        ("kill", "kill"),
+        ("cek", "cek"),
+    ];
+    for (prefix, canonical) in VERBS {
+        if let Some(rest) = s.strip_prefix(*prefix) {
+            let num = parse_ww_number(rest)?;
+            if num == 0 {
+                return None;
+            }
+            return Some((*canonical, num));
+        }
+    }
+    None
+}
+
+fn split_ww_command(args: &str) -> (String, String) {
+    let s = args.trim().trim_start_matches('/').trim().to_ascii_lowercase();
+    const CMDS: &[&str] = &[
+        "create", "buat", "join", "masuk", "start", "mulai", "vote", "stop", "bubar",
+    ];
+    for cmd in CMDS {
+        if let Some(rest) = s.strip_prefix(*cmd) {
+            return (cmd.to_string(), rest.trim().to_string());
+        }
+    }
+    (String::new(), String::new())
 }
 
 fn format_ww_roster(s: &WwSession) -> String {
@@ -2016,10 +2069,7 @@ impl Command for Werewolf {
             }
             let chat = ctx.info.source.chat.to_string();
             let (pid, pname) = resolve_player(ctx).await;
-            let (sub, rest) = match args.trim().split_once(' ') {
-                Some((s, r)) => (s.trim().to_lowercase(), r.trim()),
-                None => (args.trim().to_lowercase(), ""),
-            };
+            let (sub, rest) = split_ww_command(args);
 
             match sub.as_str() {
                 "create" | "buat" => {
@@ -2157,11 +2207,15 @@ impl Command for Werewolf {
                     }
                 }
                 "vote" => {
-                    let Ok(target_num) = rest.parse::<usize>() else {
+                    let Some(target_num) = parse_ww_number(&rest) else {
                         ctx.reply_quoting("Gunakan `/ww vote <nomor pemain>`.").await?;
                         return Ok(());
                     };
-                    let idx = target_num.saturating_sub(1);
+                    if target_num == 0 {
+                        ctx.reply_quoting("Nomor pemain mulai dari 1.").await?;
+                        return Ok(());
+                    }
+                    let idx = target_num - 1;
                     enum VoteOutcome {
                         Err(String),
                         Waiting(usize, usize),
@@ -2413,5 +2467,53 @@ mod tests {
     fn normalizes_quiz_answers() {
         assert_eq!(normalize_ans("  Bunglon!! "), "bunglon");
         assert_eq!(normalize_ans("Ayam   Goreng"), "ayam goreng");
+    }
+
+    #[test]
+    fn parses_ww_night_actions_leniently() {
+        // Werewolf / kill
+        for input in [
+            "kill 3", "kill 4", "kill 1", "kill<2>", "kill (1)", "kill nomor 1", "kill2",
+            "bunuh 2", "BUNUH<3>", "/kill 4",
+        ] {
+            assert!(parse_ww_night_action(input).is_some(), "gagal parse: {input}");
+        }
+        assert_eq!(parse_ww_night_action("kill 3"), Some(("kill", 3)));
+        assert_eq!(parse_ww_night_action("kill<2>"), Some(("kill", 2)));
+        assert_eq!(parse_ww_night_action("kill nomor 1"), Some(("kill", 1)));
+
+        // Guardian / lindung
+        for input in [
+            "Lindung1", "/lindung<1>", "lindung<1>", "Lindung 1", "lindung (1)",
+            "guard 2", "GUARD<4>", "lindung no. 3",
+        ] {
+            assert_eq!(parse_ww_night_action(input), Some(("lindung", parse_ww_number(input).unwrap())));
+        }
+
+        // Seer / cek
+        assert_eq!(parse_ww_night_action("cek 2"), Some(("cek", 2)));
+        assert_eq!(parse_ww_night_action("seer<3>"), Some(("cek", 3)));
+
+        // Invalid
+        assert_eq!(parse_ww_night_action("eh gimana sih"), None);
+        assert_eq!(parse_ww_night_action("kill"), None);
+        assert_eq!(parse_ww_night_action("kill 0"), None);
+        assert_eq!(parse_ww_night_action("lindung nomor"), None);
+    }
+
+    #[test]
+    fn parses_ww_subcommands_and_vote_targets() {
+        assert_eq!(split_ww_command("create"), ("create".to_string(), String::new()));
+        assert_eq!(split_ww_command("/ww join"), ("join".to_string(), String::new()));
+        assert_eq!(split_ww_command("vote 2"), ("vote".to_string(), "2".to_string()));
+        assert_eq!(split_ww_command("VOTE<3>"), ("vote".to_string(), "<3>".to_string()));
+        assert_eq!(split_ww_command("vote nomor 4"), ("vote".to_string(), "nomor 4".to_string()));
+
+        assert_eq!(parse_ww_number("2"), Some(2));
+        assert_eq!(parse_ww_number("<3>"), Some(3));
+        assert_eq!(parse_ww_number("(4)"), Some(4));
+        assert_eq!(parse_ww_number("nomor 5"), Some(5));
+        assert_eq!(parse_ww_number("no. 6"), Some(6));
+        assert_eq!(parse_ww_number("abc"), None);
     }
 }
