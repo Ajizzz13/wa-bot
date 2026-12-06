@@ -18,6 +18,7 @@ pub mod help;
 pub mod instagram;
 pub mod ping;
 pub mod sticker;
+pub mod sticker_video;
 pub mod swgc;
 pub mod tiktok;
 pub mod uptime;
