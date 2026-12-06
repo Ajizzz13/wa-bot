@@ -9,7 +9,8 @@ use image::imageops::{crop_imm, resize, FilterType};
 use image::RgbaImage;
 use mp4::{Mp4Reader, TrackType};
 use ogg::writing::{PacketWriteEndInfo, PacketWriter};
-use openh264::decoder::{DecodedYUV, Decoder};
+use openh264::decoder::{DecodedYUV, Decoder, DecoderConfig, Flush};
+use openh264::OpenH264API;
 use openh264::formats::YUVSource;
 use opus::{Application, Channels, Encoder as OpusEncoder};
 use symphonia::core::codecs::audio::well_known::CODEC_ID_AAC;
@@ -29,6 +30,22 @@ const OPUS_RATE: u32 = 48_000;
 const FRAME_SAMPLES: usize = 960;
 
 pub type VResult<T> = Result<T, String>;
+
+/// Debug log ke file agar tidak tertelan journald suppression.
+pub fn dbg(msg: &str) {
+    use std::io::Write;
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("/root/sticker-debug.log")
+    {
+        let _ = writeln!(f, "[{secs}] {msg}");
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct VideoInfo {
@@ -146,6 +163,10 @@ fn frame_image(yuv: &DecodedYUV<'_>, tw: u32, th: u32, keep_aspect: bool) -> VRe
 }
 
 /// Decode H.264 dan encode animated WebP dengan retry kualitas untuk batas 1 MB.
+///
+/// Mengikuti contoh resmi crate `openh264` (examples/mp4): satu `decode()` per
+/// access-unit utuh, SPS/PPS dari avcC disisipkan sebelum keyframe, dan
+/// decoder memakai `Flush::NoFlush`.
 pub fn convert(video_bytes: &[u8], info: VideoInfo) -> VResult<VideoSticker> {
     let (tw, th, keep_aspect) = target_dimensions(info.width, info.height);
     let seconds = info.seconds.clamp(1, 10);
@@ -153,22 +174,43 @@ pub fn convert(video_bytes: &[u8], info: VideoInfo) -> VResult<VideoSticker> {
 
     let mut reader = Mp4Reader::read_header(Cursor::new(video_bytes), video_bytes.len() as u64)
         .map_err(|e| format!("gagal membaca MP4: {e}"))?;
-    let (track_id, sample_count, headers) = {
+    let (track_id, sample_count, length_size, sps_list, pps_list) = {
         let track = reader
             .tracks()
             .values()
             .find(|t| matches!(t.track_type(), Ok(TrackType::Video)))
             .ok_or_else(|| "track video tidak ditemukan".to_string())?;
-        let mut headers = Vec::new();
-        if let Ok(sps) = track.sequence_parameter_set() {
-            annex_b_start(sps, &mut headers);
+        let avcc = track
+            .trak
+            .mdia
+            .minf
+            .stbl
+            .stsd
+            .avc1
+            .as_ref()
+            .map(|a| &a.avcc);
+        let length_size = avcc.map(|c| c.length_size_minus_one as usize + 1).unwrap_or(4);
+        let mut sps_list: Vec<Vec<u8>> = avcc
+            .map(|c| c.sequence_parameter_sets.iter().map(|n| n.bytes.clone()).collect())
+            .unwrap_or_default();
+        let mut pps_list: Vec<Vec<u8>> = avcc
+            .map(|c| c.picture_parameter_sets.iter().map(|n| n.bytes.clone()).collect())
+            .unwrap_or_default();
+        if sps_list.is_empty() {
+            if let Ok(sps) = track.sequence_parameter_set() {
+                sps_list.push(sps.to_vec());
+            }
         }
-        if let Ok(pps) = track.picture_parameter_set() {
-            annex_b_start(pps, &mut headers);
+        if pps_list.is_empty() {
+            if let Ok(pps) = track.picture_parameter_set() {
+                pps_list.push(pps.to_vec());
+            }
         }
-        (track.track_id(), reader.sample_count(track.track_id()), headers)
+        let count = reader.sample_count(track.track_id());
+        (track.track_id(), count, length_size, sps_list, pps_list)
     };
     let sample_count = sample_count.map_err(|e| format!("gagal menghitung sample: {e}"))?;
+
     // Estimasi fps sumber dari durasi track (bukan durasi pesan WA yang bisa meleset).
     let track_secs = reader
         .tracks()
@@ -178,21 +220,23 @@ pub fn convert(video_bytes: &[u8], info: VideoInfo) -> VResult<VideoSticker> {
         .unwrap_or(seconds as f64);
     let src_fps = sample_count as f64 / track_secs.max(0.2);
     let mut step = (src_fps / TARGET_FPS as f64).round().max(1.0) as usize;
-    // Jika durasi track tidak masuk akal, jatuh ke setiap frame.
     if !src_fps.is_finite() || src_fps < 1.0 || src_fps > 240.0 {
         step = 1;
     }
-    eprintln!("[StickerVideo] track={track_id} samples={sample_count} track_secs={track_secs:.2} src_fps={src_fps:.1} step={step}");
+    dbg(&format!(
+        "convert track={track_id} samples={sample_count} track_secs={track_secs:.2} src_fps={src_fps:.1} step={step} len_size={length_size} sps={} pps={}",
+        sps_list.len(),
+        pps_list.len()
+    ));
 
-    let mut decoder = Decoder::new().map_err(|e| format!("gagal init decoder H.264: {e}"))?;
-    // OpenH264 sering error di NAL awal/frame korup; docs menyebutnya
-    // non-fatal, lanjut saja sampai ada frame yang keluar.
-    for nal in openh264::nal_units(&headers) {
-        let _ = decoder.decode(nal);
-    }
+    let dec_config = DecoderConfig::new().flush_after_decode(Flush::NoFlush);
+    let mut decoder = Decoder::with_api_config(OpenH264API::from_source(), dec_config)
+        .map_err(|e| format!("gagal init decoder H.264: {e}"))?;
 
     let mut frames: Vec<(RgbaImage, i32)> = Vec::with_capacity(limit_frames);
     let mut decoded_idx = 0usize;
+    let mut decode_errs = 0usize;
+    let mut au_buf: Vec<u8> = Vec::new();
 
     let mut push_yuv = |yuv: &DecodedYUV<'_>, frames: &mut Vec<(RgbaImage, i32)>| -> VResult<()> {
         if decoded_idx % step != 0 {
@@ -215,18 +259,40 @@ pub fn convert(video_bytes: &[u8], info: VideoInfo) -> VResult<VideoSticker> {
             .read_sample(track_id, id)
             .map_err(|e| format!("gagal membaca sample {id}: {e}"))?
             .ok_or_else(|| format!("sample {id} kosong"))?;
-        let annex_b = avcc_to_annex_b(&sample.bytes[..]);
-        for nal in openh264::nal_units(&annex_b) {
-            if frames.len() >= limit_frames {
+
+        au_buf.clear();
+        if sample.is_sync {
+            for sps in &sps_list {
+                annex_b_start(sps, &mut au_buf);
+            }
+            for pps in &pps_list {
+                annex_b_start(pps, &mut au_buf);
+            }
+        }
+        let data: &[u8] = &sample.bytes[..];
+        let mut pos = 0usize;
+        while pos + length_size <= data.len() {
+            let mut nal_len = 0usize;
+            for i in 0..length_size {
+                nal_len = (nal_len << 8) | data[pos + i] as usize;
+            }
+            if nal_len == 0 || pos + length_size + nal_len > data.len() {
                 break;
             }
-            match decoder.decode(nal) {
-                Ok(Some(yuv)) => push_yuv(&yuv, &mut frames)?,
-                Ok(None) => {}
-                Err(e) => {
-                    // Decode error non-fatal (mis. NAL pertama/frame rusak):
-                    // teruskan sampai dapat frame, jangan gagalkan semua stiker.
-                    eprintln!("OpenH264 decode warning: {e}");
+            annex_b_start(&data[pos + length_size..pos + length_size + nal_len], &mut au_buf);
+            pos += length_size + nal_len;
+        }
+        if au_buf.is_empty() {
+            continue;
+        }
+
+        match decoder.decode(&au_buf) {
+            Ok(Some(yuv)) => push_yuv(&yuv, &mut frames)?,
+            Ok(None) => {}
+            Err(e) => {
+                decode_errs += 1;
+                if decode_errs == 1 {
+                    dbg(&format!("first decode error sample {id}: {e}"));
                 }
             }
         }
@@ -236,20 +302,26 @@ pub fn convert(video_bytes: &[u8], info: VideoInfo) -> VResult<VideoSticker> {
     }
 
     if frames.len() < limit_frames {
-        if let Ok(remaining) = decoder.flush_remaining() {
-            for yuv in remaining {
-                if frames.len() >= limit_frames {
-                    break;
+        match decoder.flush_remaining() {
+            Ok(remaining) => {
+                for yuv in &remaining {
+                    if frames.len() >= limit_frames {
+                        break;
+                    }
+                    push_yuv(yuv, &mut frames)?;
                 }
-                push_yuv(&yuv, &mut frames)?;
             }
+            Err(e) => dbg(&format!("flush error: {e}")),
         }
     }
 
+    dbg(&format!(
+        "decoded frames={} decoded_idx={decoded_idx} decode_errs={decode_errs}",
+        frames.len()
+    ));
     if frames.is_empty() {
         return Err("tidak ada frame video yang berhasil di-decode".to_string());
     }
-    eprintln!("[StickerVideo] decoded frames={} (limit {limit_frames})", frames.len());
 
     for quality in [45.0f32, 55.0, 62.0, 68.0] {
         let mut config = WebPConfig::new().map_err(|_| "gagal init WebPConfig".to_string())?;
@@ -262,6 +334,7 @@ pub fn convert(video_bytes: &[u8], info: VideoInfo) -> VResult<VideoSticker> {
         }
         let encoded = encoder.try_encode().map_err(|e| format!("encode WebP gagal: {e:?}"))?;
         let bytes = encoded.to_vec();
+        dbg(&format!("webp quality={quality} bytes={}", bytes.len()));
         if bytes.len() <= MAX_WEBP_BYTES {
             return Ok(VideoSticker {
                 bytes,
@@ -379,7 +452,7 @@ pub fn audio(video_bytes: &[u8], max_seconds: u32) -> VResult<SoundAudio> {
         let decoded = match decoder.decode(&packet) {
             Ok(d) => d,
             Err(symphonia::core::errors::Error::DecodeError(e)) => {
-                eprintln!("[StickerVideo] AAC decode warning: {e}");
+                dbg(&format!("AAC decode warning packet: {e}"));
                 continue;
             }
             Err(e) => return Err(format!("decode AAC gagal: {e}")),
@@ -406,6 +479,7 @@ pub fn audio(video_bytes: &[u8], max_seconds: u32) -> VResult<SoundAudio> {
     }
 
     eprintln!("[StickerVideo] audio packets decoded samples={} rate={src_rate}", mono.len());
+    dbg(&format!("audio track={track_id} samples={} rate={src_rate}", mono.len()));
     if mono.is_empty() {
         return Err("audio tidak mengandung sample".to_string());
     }
@@ -438,8 +512,9 @@ pub fn audio(video_bytes: &[u8], max_seconds: u32) -> VResult<SoundAudio> {
         writer
             .write_packet(opus_tags(), serial, PacketWriteEndInfo::EndPage, 0)
             .map_err(|e| format!("gagal menulis OpusTags: {e}"))?;
+        let pkt_count = packets.len();
         let mut granule = 0u64;
-        let last = packets.len() - 1;
+        let last = pkt_count - 1;
         for (i, packet) in packets.into_iter().enumerate() {
             granule += FRAME_SAMPLES as u64;
             let info = if i == last {
@@ -452,6 +527,7 @@ pub fn audio(video_bytes: &[u8], max_seconds: u32) -> VResult<SoundAudio> {
                 .map_err(|e| format!("gagal menulis packet Opus: {e}"))?;
         }
     }
+    dbg(&format!("audio ogg bytes={}", out.len()));
     if out.len() > MAX_WEBP_BYTES {
         return Err("ukuran audio stiker melebihi batas 1 MB".to_string());
     }
