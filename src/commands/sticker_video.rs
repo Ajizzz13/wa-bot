@@ -422,7 +422,7 @@ pub fn audio(video_bytes: &[u8], max_seconds: u32) -> VResult<SoundAudio> {
         let mk_asc = |profile: u8, freq_index: u8, chan: u8| -> Vec<u8> {
             vec![
                 (profile << 3) | (freq_index >> 1),
-                (freq_index << 7) | (chan << 3),
+                ((freq_index & 1) << 7) | (chan << 3),
             ]
         };
         let mut candidates: Vec<Vec<u8>> = vec![mk_asc(dec.profile, dec.freq_index, dec.chan_conf)];
