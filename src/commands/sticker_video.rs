@@ -391,7 +391,7 @@ pub fn audio(video_bytes: &[u8], max_seconds: u32) -> VResult<SoundAudio> {
     let mut reader = Mp4Reader::read_header(Cursor::new(video_bytes), video_bytes.len() as u64)
         .map_err(|e| format!("gagal membaca MP4 (audio): {e}"))?;
 
-    let (track_id, asc, sample_count) = {
+    let (track_id, asc_candidates, sample_count) = {
         let track = reader
             .tracks()
             .values()
@@ -417,25 +417,55 @@ pub fn audio(video_bytes: &[u8], max_seconds: u32) -> VResult<SoundAudio> {
         if dec.profile >= 32 {
             return Err(format!("profile AAC tidak didukung: {}", dec.profile));
         }
-        let asc = vec![
-            (dec.profile << 3) | (dec.freq_index >> 1),
-            (dec.freq_index << 7) | (dec.chan_conf << 3),
-        ];
+        // Kandidat ASC: as-is, varian output-rate untuk HE (freq 44100),
+        // dan varian inti LC. FDK menolak sebagian kombinasi; coba bergantian.
+        let mk_asc = |profile: u8, freq_index: u8, chan: u8| -> Vec<u8> {
+            vec![
+                (profile << 3) | (freq_index >> 1),
+                (freq_index << 7) | (chan << 3),
+            ]
+        };
+        let mut candidates: Vec<Vec<u8>> = vec![mk_asc(dec.profile, dec.freq_index, dec.chan_conf)];
+        if dec.profile == 5 {
+            // HE implicit: freq_index sebaiknya output rate (44100 -> 4).
+            candidates.push(mk_asc(5, 4, dec.chan_conf));
+            // Inti LC pada core rate apa adanya.
+            candidates.push(mk_asc(2, dec.freq_index, dec.chan_conf));
+        }
+        candidates.dedup();
         dbg(&format!(
-            "audio track={tid} profile={} freq_index={} chan={} asc={asc:02x?}",
-            dec.profile, dec.freq_index, dec.chan_conf
+            "audio track={tid} profile={} freq_index={} chan={} samplerate={} candidates={candidates:02x?}",
+            dec.profile,
+            dec.freq_index,
+            dec.chan_conf,
+            mp4a.samplerate.value()
         ));
         let count = reader
             .sample_count(tid)
             .map_err(|e| format!("gagal menghitung sample audio: {e}"))?;
-        (tid, asc, count)
+        (tid, candidates, count)
     };
 
     let mut decoder = FdkDecoder::new(Transport::Raw);
     let _ = decoder.set_max_output_channels(2);
-    decoder
-        .config_raw(&asc)
-        .map_err(|e| format!("FDK config gagal: {e}"))?;
+    let mut configured = false;
+    for asc in &asc_candidates {
+        match decoder.config_raw(asc) {
+            Ok(()) => {
+                dbg(&format!("audio fdk config ok asc={asc:02x?}"));
+                configured = true;
+                break;
+            }
+            Err(e) => {
+                dbg(&format!("audio fdk config gagal asc={asc:02x?}: {e}"));
+                decoder = FdkDecoder::new(Transport::Raw);
+                let _ = decoder.set_max_output_channels(2);
+            }
+        }
+    }
+    if !configured {
+        return Err("FDK config gagal untuk semua kandidat ASC".to_string());
+    }
     dbg("audio fdk ready");
 
     let mut mono = Vec::<f32>::new();
