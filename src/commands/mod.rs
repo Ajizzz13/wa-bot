@@ -26,6 +26,7 @@ pub mod private_mode;
 pub mod ytmp3;
 pub mod owner;
 pub mod online;
+pub mod rate_limit;
 pub mod rvo;
 
 pub type CommandResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
@@ -164,6 +165,7 @@ fn save_settings(st: &BotSettings) {
 pub struct BotContext {
     pub start_time: Instant,
     pub commands: Vec<CommandMeta>,
+    pub rate_limiter: Arc<rate_limit::RateLimiter>,
     pub media_permits: Arc<Semaphore>,
     pub http: ureq::Agent,
     pub private_mode: Arc<AtomicBool>,
@@ -551,6 +553,7 @@ impl CommandRegistry {
             bot_ctx: BotContext {
                 start_time: Instant::now(),
                 commands: meta,
+                rate_limiter: Arc::new(rate_limit::RateLimiter::new()),
                 media_permits: Arc::new(Semaphore::new(2)),
                 http,
                 private_mode: Arc::new(AtomicBool::new(st.private_mode)),
@@ -619,6 +622,18 @@ impl CommandRegistry {
                     .any(|a| a.eq_ignore_ascii_case(&normalized));
 
             if matches {
+                let sender_user = ctx.info.source.sender.user_base();
+                let key = if sender_user.is_empty() {
+                    ctx.info.source.sender.to_string()
+                } else {
+                    sender_user.to_string()
+                };
+                let decision = bot.rate_limiter.check(&key, Instant::now());
+                if !owner && decision != rate_limit::Decision::Allow {
+                    eprintln!("[RATE] {key} {decision:?}");
+                    return true;
+                }
+
                 if let Err(e) = cmd.execute(ctx, args, &self.bot_ctx).await {
                     eprintln!("command {} failed: {e}", cmd.name());
                     let _ = ctx.reply(format!("Terjadi kesalahan: {e}")).await;
