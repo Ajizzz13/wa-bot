@@ -61,6 +61,15 @@ pub struct UpdateConfig {
     pub restart: bool,
 }
 
+pub struct LogoutConfig {
+    pub data_dir: PathBuf,
+    pub db_path: Option<PathBuf>,
+    pub pid_file: PathBuf,
+    pub yes: bool,
+    pub force: bool,
+    pub timeout_secs: u64,
+}
+
 pub enum CliAction {
     Run(RunConfig),
     Stop(StopConfig),
@@ -68,6 +77,7 @@ pub enum CliAction {
     Status(StatusConfig),
     Logs(LogsConfig),
     Update(UpdateConfig),
+    Logout(LogoutConfig),
     Help(Option<String>),
     Version,
 }
@@ -304,6 +314,12 @@ where
                 return Ok(CliAction::Help(Some("update".to_string())));
             }
             parse_update_flags(&args[1..])
+        }
+        "logout" | "unpair" => {
+            if args.iter().skip(1).any(|a| a == "-h" || a == "--help") {
+                return Ok(CliAction::Help(Some("logout".to_string())));
+            }
+            parse_logout_flags(&args[1..])
         }
         _ if first.starts_with('-') => {
             // Kompatibilitas mundur: `wa-bot --phone 628xxx -m` berjalan sebagai `run`
@@ -639,6 +655,62 @@ fn parse_update_flags(slice: &[String]) -> Result<CliAction, String> {
     }))
 }
 
+fn parse_logout_flags(slice: &[String]) -> Result<CliAction, String> {
+    let mut data_dir_opt: Option<PathBuf> = None;
+    let mut db_path: Option<PathBuf> = None;
+    let mut pid_file_opt: Option<PathBuf> = None;
+    let mut yes = false;
+    let mut force = false;
+    let mut timeout_secs = 10u64;
+
+    let mut iter = slice.to_vec().into_iter().peekable();
+    while let Some(raw) = iter.next() {
+        let (flag, inline) = split_flag(&raw);
+        match flag {
+            "--data-dir" => {
+                let val = next_flag_value(flag, inline, &mut iter)?;
+                data_dir_opt = Some(PathBuf::from(val));
+            }
+            "--db" => {
+                let val = next_flag_value(flag, inline, &mut iter)?;
+                db_path = Some(absolutize_path(Path::new(&val)));
+            }
+            "--pid-file" => {
+                let val = next_flag_value(flag, inline, &mut iter)?;
+                pid_file_opt = Some(absolutize_path(Path::new(&val)));
+            }
+            "-y" | "--yes" => {
+                yes = true;
+            }
+            "-f" | "--force" => {
+                force = true;
+                yes = true;
+            }
+            "--timeout" => {
+                let val = next_flag_value(flag, inline, &mut iter)?;
+                timeout_secs = val
+                    .parse::<u64>()
+                    .map_err(|_| format!("Nilai timeout tidak valid: '{val}'"))?;
+            }
+            other => {
+                return Err(format!("Opsi tidak dikenal untuk logout: '{other}'"));
+            }
+        }
+    }
+
+    let data_dir = resolve_data_dir(data_dir_opt.as_deref());
+    let pid_file = pid_file_opt.unwrap_or_else(|| default_pid_path(&data_dir));
+
+    Ok(CliAction::Logout(LogoutConfig {
+        data_dir,
+        db_path,
+        pid_file,
+        yes,
+        force,
+        timeout_secs,
+    }))
+}
+
 pub fn print_help(topic: Option<&str>) {
     let bin = invoked_bin_name();
     let version = env!("CARGO_PKG_VERSION");
@@ -739,6 +811,25 @@ pub fn print_help(topic: Option<&str>) {
                    -h, --help             Tampilkan bantuan ini"
             );
         }
+        Some("logout") | Some("unpair") => {
+            println!(
+                "{bin} {version} ({short_sha})\n\n\
+                 PENGGUNAAN:\n\
+                   {bin} logout [OPSI]\n\n\
+                 DESKRIPSI:\n\
+                   Menghentikan bot jika sedang berjalan lalu menghapus database sesi\n\
+                   WhatsApp (whatsapp.db) agar bisa pairing ulang dari awal.\n\
+                   Pengaturan bot (owner, grup, jadwal, skor game) tetap disimpan.\n\n\
+                 OPSI:\n\
+                   -y, --yes              Lewati konfirmasi interaktif\n\
+                   -f, --force            Lewati konfirmasi & hentikan proses paksa (SIGKILL)\n\
+                       --data-dir <PATH>  Folder data persisten (default: ~/.local/share/wabot)\n\
+                       --db <PATH>        Override path file SQLite sesi yang dihapus\n\
+                       --pid-file <PATH>  Path file PID (default: <data-dir>/wabot.pid)\n\
+                       --timeout <DETIK>  Batas tunggu stop proses sebelum SIGKILL (default: 10)\n\
+                   -h, --help             Tampilkan bantuan ini"
+            );
+        }
         _ => {
             println!(
                 "{bin} {version} ({short_sha}) — WhatsApp Bot CLI\n\n\
@@ -750,6 +841,7 @@ pub fn print_help(topic: Option<&str>) {
                    start      Jalankan bot di background (daemon)\n\
                    stop       Hentikan bot yang sedang berjalan\n\
                    restart    Restart bot (menghentikan lalu menyalakan ulang)\n\
+                   logout     Hapus sesi WhatsApp agar bisa pairing ulang\n\
                    status     Cek status, PID, uptime, dan RAM bot\n\
                    logs       Lihat atau ikuti log bot daemon\n\
                    update     Cek atau perbarui binary bot ke rilis terbaru\n\
@@ -761,6 +853,7 @@ pub fn print_help(topic: Option<&str>) {
                    {bin} status\n\
                    {bin} logs -f\n\
                    {bin} update --restart\n\
+                   {bin} logout\n\
                    {bin} restart\n\
                    {bin} stop\n\n\
                  Jalankan '{bin} <PERINTAH> --help' untuk detail opsi tiap perintah."
@@ -1454,6 +1547,92 @@ pub fn run_update(cfg: &UpdateConfig) -> Result<(), String> {
     Ok(())
 }
 
+fn append_path_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut s = OsString::from(path.as_os_str());
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
+pub fn run_logout(cfg: &LogoutConfig) -> Result<(), String> {
+    let bin = invoked_bin_name();
+    let saved = load_state(&cfg.pid_file);
+    let hint = saved.as_ref().and_then(|s| s.exe_name.as_deref());
+    let running_pid = read_pid_file(&cfg.pid_file).filter(|&p| is_bot_pid_alive(p, hint));
+
+    let db_path = cfg
+        .db_path
+        .clone()
+        .or_else(|| saved.as_ref().and_then(|s| s.db_path.clone()))
+        .unwrap_or_else(|| absolutize_path(&default_db_path(&cfg.data_dir)));
+
+    let targets = [
+        db_path.clone(),
+        append_path_suffix(&db_path, "-wal"),
+        append_path_suffix(&db_path, "-shm"),
+        append_path_suffix(&db_path, "-journal"),
+    ];
+
+    let any_existing = targets.iter().any(|p| p.exists());
+    if !any_existing && running_pid.is_none() {
+        println!(
+            "Belum ada sesi tersimpan (file database tidak ditemukan: {}).",
+            db_path.display()
+        );
+        return Ok(());
+    }
+
+    if !cfg.yes {
+        println!("Target DB : {}", db_path.display());
+        if let Some(pid) = running_pid {
+            println!("Status    : Bot sedang berjalan (PID {pid}) dan akan dihentikan lebih dulu.");
+        }
+        print!("Hapus sesi WhatsApp agar bot logout? [y/N]: ");
+        let _ = std::io::stdout().flush();
+        let mut answer = String::new();
+        if std::io::stdin().read_line(&mut answer).is_err() {
+            return Err("Gagal membaca konfirmasi. Gunakan '--yes' untuk melewati konfirmasi.".to_string());
+        }
+        let ans = answer.trim().to_ascii_lowercase();
+        if ans != "y" && ans != "yes" {
+            if ans.is_empty() {
+                println!("Logout dibatalkan. Gunakan '-y'/'--yes' untuk melewati konfirmasi.");
+            } else {
+                println!("Logout dibatalkan.");
+            }
+            return Ok(());
+        }
+    }
+
+    if running_pid.is_some() {
+        let stop_cfg = StopConfig {
+            pid_file: cfg.pid_file.clone(),
+            force: cfg.force,
+            timeout_secs: cfg.timeout_secs,
+        };
+        stop_bot(&stop_cfg)?;
+    }
+
+    let mut removed_count = 0usize;
+    for path in &targets {
+        match fs::remove_file(path) {
+            Ok(()) => removed_count += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!("Gagal menghapus file sesi {}: {e}", path.display()));
+            }
+        }
+    }
+
+    if removed_count > 0 {
+        println!("[+] Sesi WhatsApp berhasil dihapus ({removed_count} file).");
+    } else {
+        println!("[+] Bot dihentikan; tidak ada file database sesi yang tersisa.");
+    }
+    println!("    Pengaturan bot (bot_settings.json, jadwal, skor) tetap dipertahankan.");
+    println!("    Jalankan '{bin} run --phone <NOMOR>' atau '{bin} start --phone <NOMOR>' untuk pairing ulang.");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1622,6 +1801,45 @@ mod tests {
         assert!(matches!(
             parse_args_from(vec_s(&["update", "--help"])).expect("update help"),
             CliAction::Help(Some(ref t)) if t == "update"
+        ));
+    }
+
+    #[test]
+    fn parses_logout_flags_and_help() {
+        match parse_args_from(vec_s(&[
+            "logout",
+            "--data-dir",
+            "/tmp/wb-out",
+            "--yes",
+            "--timeout",
+            "5",
+        ]))
+        .expect("logout yes")
+        {
+            CliAction::Logout(cfg) => {
+                assert!(cfg.yes);
+                assert!(!cfg.force);
+                assert_eq!(cfg.timeout_secs, 5);
+                assert_eq!(cfg.data_dir, PathBuf::from("/tmp/wb-out"));
+                assert_eq!(cfg.pid_file, PathBuf::from("/tmp/wb-out/wabot.pid"));
+            }
+            _ => panic!("expected Logout"),
+        }
+
+        match parse_args_from(vec_s(&["unpair", "-f", "--db", "/tmp/custom.sqlite"]))
+            .expect("unpair force")
+        {
+            CliAction::Logout(cfg) => {
+                assert!(cfg.yes);
+                assert!(cfg.force);
+                assert_eq!(cfg.db_path, Some(PathBuf::from("/tmp/custom.sqlite")));
+            }
+            _ => panic!("expected Logout"),
+        }
+
+        assert!(matches!(
+            parse_args_from(vec_s(&["logout", "--help"])).expect("logout help"),
+            CliAction::Help(Some(ref t)) if t == "logout"
         ));
     }
 }

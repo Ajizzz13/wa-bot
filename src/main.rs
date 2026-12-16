@@ -8,6 +8,7 @@ use std::time::Duration;
 use commands::CommandRegistry;
 use whatsapp_rust::pair_code::PairCodeOptions;
 use whatsapp_rust::prelude::*;
+use whatsapp_rust::wacore::store::DevicePropsOverride;
 
 #[cfg(target_env = "musl")]
 #[global_allocator]
@@ -194,6 +195,12 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        cli::CliAction::Logout(cfg) => {
+            if let Err(e) = cli::run_logout(&cfg) {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            }
+        }
         cli::CliAction::Stop(cfg) => {
             if let Err(e) = cli::stop_bot(&cfg) {
                 eprintln!("Error: {e}");
@@ -280,6 +287,11 @@ async fn run_bot_async(cfg: cli::RunConfig) -> Result<(), Box<dyn std::error::Er
 
     let mut builder = Bot::builder()
         .with_backend(store)
+        .with_device_props(
+            DevicePropsOverride::new()
+                .with_os("Windows")
+                .with_platform_type(wa::device_props::PlatformType::CHROME),
+        )
         .skip_history_sync()
         .on_pair_code(|code, timeout| async move {
             eprintln!("\n========================================");
