@@ -26,3 +26,6 @@ opus = "0.4"
 ogg = "0.9"
 libc = "0.2"
 freefire-online = { git = "https://github.com/Ajizzz13/freefire-online-rust", rev = "b9dd2b2c6de5ef42841b23d0c49047b93e860aab" }
+
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = "0.1"

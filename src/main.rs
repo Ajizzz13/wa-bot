@@ -9,6 +9,10 @@ use commands::CommandRegistry;
 use whatsapp_rust::pair_code::PairCodeOptions;
 use whatsapp_rust::prelude::*;
 
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 static MEMORY_MONITOR_ENABLED: AtomicBool = AtomicBool::new(false);
 
 pub fn bot_memory_stat() -> String {
