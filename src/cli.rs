@@ -53,12 +53,21 @@ pub struct LogsConfig {
     pub follow: bool,
 }
 
+pub struct UpdateConfig {
+    pub data_dir: PathBuf,
+    pub pid_file: PathBuf,
+    pub check_only: bool,
+    pub force: bool,
+    pub restart: bool,
+}
+
 pub enum CliAction {
     Run(RunConfig),
     Stop(StopConfig),
     Restart(RestartConfig),
     Status(StatusConfig),
     Logs(LogsConfig),
+    Update(UpdateConfig),
     Help(Option<String>),
     Version,
 }
@@ -289,6 +298,12 @@ where
                 return Ok(CliAction::Help(Some("logs".to_string())));
             }
             parse_logs_flags(&args[1..])
+        }
+        "update" | "upgrade" | "self-update" => {
+            if args.iter().skip(1).any(|a| a == "-h" || a == "--help") {
+                return Ok(CliAction::Help(Some("update".to_string())));
+            }
+            parse_update_flags(&args[1..])
         }
         _ if first.starts_with('-') => {
             // Kompatibilitas mundur: `wa-bot --phone 628xxx -m` berjalan sebagai `run`
@@ -578,6 +593,52 @@ fn parse_logs_flags(slice: &[String]) -> Result<CliAction, String> {
     }))
 }
 
+fn parse_update_flags(slice: &[String]) -> Result<CliAction, String> {
+    let mut data_dir_opt: Option<PathBuf> = None;
+    let mut pid_file_opt: Option<PathBuf> = None;
+    let mut check_only = false;
+    let mut force = false;
+    let mut restart = false;
+
+    let mut iter = slice.to_vec().into_iter().peekable();
+    while let Some(raw) = iter.next() {
+        let (flag, inline) = split_flag(&raw);
+        match flag {
+            "--data-dir" => {
+                let val = next_flag_value(flag, inline, &mut iter)?;
+                data_dir_opt = Some(PathBuf::from(val));
+            }
+            "--pid-file" => {
+                let val = next_flag_value(flag, inline, &mut iter)?;
+                pid_file_opt = Some(absolutize_path(Path::new(&val)));
+            }
+            "-c" | "--check" => {
+                check_only = true;
+            }
+            "-f" | "--force" => {
+                force = true;
+            }
+            "-r" | "--restart" => {
+                restart = true;
+            }
+            other => {
+                return Err(format!("Opsi tidak dikenal untuk update: '{other}'"));
+            }
+        }
+    }
+
+    let data_dir = resolve_data_dir(data_dir_opt.as_deref());
+    let pid_file = pid_file_opt.unwrap_or_else(|| default_pid_path(&data_dir));
+
+    Ok(CliAction::Update(UpdateConfig {
+        data_dir,
+        pid_file,
+        check_only,
+        force,
+        restart,
+    }))
+}
+
 pub fn print_help(topic: Option<&str>) {
     let bin = invoked_bin_name();
     let version = env!("CARGO_PKG_VERSION");
@@ -661,6 +722,23 @@ pub fn print_help(topic: Option<&str>) {
                    -h, --help             Tampilkan bantuan ini"
             );
         }
+        Some("update") | Some("upgrade") | Some("self-update") => {
+            println!(
+                "{bin} {version} ({short_sha})\n\n\
+                 PENGGUNAAN:\n\
+                   {bin} update [OPSI]\n\n\
+                 DESKRIPSI:\n\
+                   Memeriksa dan memperbarui binary bot dari rilis terbaru di GitHub\n\
+                   disertai verifikasi SHA-256 dan backup otomatis.\n\n\
+                 OPSI:\n\
+                   -c, --check            Hanya cek versi terbaru tanpa mengunduh/mengganti binary\n\
+                   -f, --force            Paksa unduh dan pasang ulang meskipun versi sama\n\
+                   -r, --restart          Otomatis restart bot jika sedang berjalan\n\
+                       --data-dir <PATH>  Folder data persisten (default: ~/.local/share/wabot)\n\
+                       --pid-file <PATH>  Path file PID (default: <data-dir>/wabot.pid)\n\
+                   -h, --help             Tampilkan bantuan ini"
+            );
+        }
         _ => {
             println!(
                 "{bin} {version} ({short_sha}) — WhatsApp Bot CLI\n\n\
@@ -674,6 +752,7 @@ pub fn print_help(topic: Option<&str>) {
                    restart    Restart bot (menghentikan lalu menyalakan ulang)\n\
                    status     Cek status, PID, uptime, dan RAM bot\n\
                    logs       Lihat atau ikuti log bot daemon\n\
+                   update     Cek atau perbarui binary bot ke rilis terbaru\n\
                    version    Tampilkan versi binary\n\
                    help       Tampilkan pesan bantuan ini\n\n\
                  CONTOH:\n\
@@ -681,6 +760,7 @@ pub fn print_help(topic: Option<&str>) {
                    {bin} start --phone 628123456789 -m\n\
                    {bin} status\n\
                    {bin} logs -f\n\
+                   {bin} update --restart\n\
                    {bin} restart\n\
                    {bin} stop\n\n\
                  Jalankan '{bin} <PERINTAH> --help' untuk detail opsi tiap perintah."
@@ -1267,6 +1347,113 @@ pub fn show_logs(cfg: &LogsConfig) -> Result<(), String> {
     }
 }
 
+pub fn run_update(cfg: &UpdateConfig) -> Result<(), String> {
+    set_active_data_dir(&cfg.data_dir);
+
+    let bin = invoked_bin_name();
+    let version = env!("CARGO_PKG_VERSION");
+    let local_sha = crate::commands::autoupdate::BUILD_SHA;
+    let local_short = if local_sha.len() >= 7 {
+        &local_sha[..7]
+    } else {
+        local_sha
+    };
+    let exe_path = std::env::current_exe()
+        .map_err(|e| format!("Gagal membaca lokasi binary saat ini: {e}"))?;
+
+    println!("Binary   : {}", exe_path.display());
+    println!("Versi    : {version} ({local_short})");
+    println!("Memeriksa rilis terbaru...");
+
+    let agent: ureq::Agent = ureq::config::Config::builder()
+        .timeout_global(Some(Duration::from_secs(30)))
+        .build()
+        .into();
+
+    let info = crate::commands::autoupdate::fetch_latest_release(&agent)?;
+    println!("Terbaru  : {} (dibangun: {})", info.short_sha, info.built_at);
+
+    let up_to_date = info.sha == local_sha;
+    if cfg.check_only {
+        if up_to_date {
+            println!("[+] Binary sudah menggunakan versi terbaru.");
+        } else {
+            println!(
+                "[!] Pembaruan tersedia: {local_short} -> {}. Jalankan '{bin} update' untuk memperbarui.",
+                info.short_sha
+            );
+        }
+        return Ok(());
+    }
+
+    if up_to_date && !cfg.force {
+        println!("[+] Binary sudah menggunakan versi terbaru ({local_short}). Gunakan '--force' untuk pasang ulang.");
+        return Ok(());
+    }
+
+    println!(
+        "Mengunduh binary terbaru & memverifikasi SHA-256 ({}...)...",
+        &info.sha256[..12.min(info.sha256.len())]
+    );
+
+    let swapped_path = match crate::commands::autoupdate::download_and_swap_binary(&agent, &info.sha256) {
+        Ok(p) => p,
+        Err(e) => {
+            if e.contains("Permission denied") {
+                return Err(format!(
+                    "{e} (coba jalankan dengan 'sudo {bin} update' jika binary berada di folder sistem)"
+                ));
+            }
+            return Err(e);
+        }
+    };
+
+    println!(
+        "[+] Binary berhasil diperbarui ({local_short} -> {}) di {}",
+        info.short_sha,
+        swapped_path.display()
+    );
+    println!("    Backup : {}", data_file("wa-bot.bak").display());
+
+    let state = load_state(&cfg.pid_file);
+    let hint = state.as_ref().and_then(|s| s.exe_name.as_deref());
+    let running_pid = read_pid_file(&cfg.pid_file).filter(|&p| is_bot_pid_alive(p, hint));
+
+    match (running_pid, cfg.restart) {
+        (Some(pid), true) => {
+            println!("Merestart bot (PID {pid}) dengan binary baru...");
+            #[cfg(unix)]
+            {
+                let mut cmd = Command::new(&swapped_path);
+                cmd.arg("restart")
+                    .arg("--data-dir")
+                    .arg(&cfg.data_dir)
+                    .arg("--pid-file")
+                    .arg(&cfg.pid_file);
+                let err = cmd.exec();
+                return Err(format!("Gagal menjalankan binary baru untuk restart: {err}"));
+            }
+            #[cfg(not(unix))]
+            {
+                return Err("Auto-restart setelah update hanya didukung di Unix/Linux.".to_string());
+            }
+        }
+        (Some(pid), false) => {
+            println!(
+                "Info: Bot masih berjalan (PID {pid}) dengan versi lama. Jalankan '{bin} restart' untuk memakai versi baru."
+            );
+        }
+        (None, true) => {
+            println!(
+                "Info: Bot sedang tidak berjalan. Jalankan '{bin} start' untuk menyalakan versi baru."
+            );
+        }
+        (None, false) => {}
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1406,5 +1593,35 @@ mod tests {
             }
             _ => panic!("expected Logs"),
         }
+    }
+
+    #[test]
+    fn parses_update_flags_and_help() {
+        match parse_args_from(vec_s(&["update", "--check", "--data-dir", "/tmp/wb-upd"]))
+            .expect("update check")
+        {
+            CliAction::Update(cfg) => {
+                assert!(cfg.check_only);
+                assert!(!cfg.force);
+                assert!(!cfg.restart);
+                assert_eq!(cfg.data_dir, PathBuf::from("/tmp/wb-upd"));
+                assert_eq!(cfg.pid_file, PathBuf::from("/tmp/wb-upd/wabot.pid"));
+            }
+            _ => panic!("expected Update"),
+        }
+
+        match parse_args_from(vec_s(&["self-update", "-f", "-r"])).expect("self-update") {
+            CliAction::Update(cfg) => {
+                assert!(!cfg.check_only);
+                assert!(cfg.force);
+                assert!(cfg.restart);
+            }
+            _ => panic!("expected Update"),
+        }
+
+        assert!(matches!(
+            parse_args_from(vec_s(&["update", "--help"])).expect("update help"),
+            CliAction::Help(Some(ref t)) if t == "update"
+        ));
     }
 }

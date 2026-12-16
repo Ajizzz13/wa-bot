@@ -315,7 +315,7 @@ pub fn download_and_swap_binary(agent: &ureq::Agent, expected_sha256: &str) -> R
 
     let exe_path = std::env::current_exe().map_err(|e| format!("gagal membaca path binary: {e}"))?;
     let new_path = exe_path.with_extension("new");
-    let bak_path = exe_path.with_extension("bak");
+    let bak_path = crate::cli::data_file("wa-bot.bak");
 
     let file = fs::File::create(&new_path)
         .map_err(|e| format!("gagal membuat file sementara binary: {e}"))?;

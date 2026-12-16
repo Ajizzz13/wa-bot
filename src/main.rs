@@ -184,6 +184,12 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        cli::CliAction::Update(cfg) => {
+            if let Err(e) = cli::run_update(&cfg) {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            }
+        }
         cli::CliAction::Stop(cfg) => {
             if let Err(e) = cli::stop_bot(&cfg) {
                 eprintln!("Error: {e}");
