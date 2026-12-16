@@ -5,8 +5,6 @@
 
 use std::io::Cursor;
 
-use image::imageops::{crop_imm, resize, FilterType};
-use image::RgbaImage;
 use mp4::{Mp4Reader, TrackType};
 use fdk_aac::dec::{Decoder as FdkDecoder, DecoderError, Transport};
 use ogg::writing::{PacketWriteEndInfo, PacketWriter};
@@ -20,7 +18,7 @@ use webp::{AnimEncoder, AnimFrame, WebPConfig};
 const MAX_WEBP_BYTES: usize = 1024 * 1024;
 const ASPECT_MIN: f64 = 0.75;
 const ASPECT_MAX: f64 = 1.35;
-const TARGET_FPS: u32 = 12;
+const MAX_ANIM_FRAMES: usize = 80;
 const OPUS_RATE: u32 = 48_000;
 const FRAME_SAMPLES: usize = 960;
 
@@ -114,6 +112,11 @@ pub fn inspect(video_bytes: &[u8]) -> VResult<VideoInfo> {
     })
 }
 
+#[cfg(test)]
+fn annex_b_start_vec(nal: &[u8], out: &mut Vec<u8>) {
+    annex_b_start(nal, out);
+}
+
 fn annex_b_start(nal: &[u8], out: &mut Vec<u8>) {
     if nal.is_empty() {
         return;
@@ -123,6 +126,7 @@ fn annex_b_start(nal: &[u8], out: &mut Vec<u8>) {
 }
 
 /// AVCC (4-byte length prefix) di MP4 -> Annex B yang dipakai openh264.
+#[cfg(test)]
 fn avcc_to_annex_b(sample: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(sample.len() + 16);
     let mut pos = 0usize;
@@ -132,29 +136,132 @@ fn avcc_to_annex_b(sample: &[u8]) -> Vec<u8> {
         if n == 0 || pos + 4 + n > sample.len() {
             break;
         }
-        annex_b_start(&sample[pos + 4..pos + 4 + n], &mut out);
+        annex_b_start_vec(&sample[pos + 4..pos + 4 + n], &mut out);
         pos += 4 + n;
     }
     out
 }
 
-fn frame_image(yuv: &DecodedYUV<'_>, tw: u32, th: u32, keep_aspect: bool) -> VResult<RgbaImage> {
-    let mut rgba = vec![0u8; yuv.rgba8_len()];
-    yuv.write_rgba8(&mut rgba);
-    let (sw, sh) = yuv.dimensions();
-    let src = RgbaImage::from_raw(sw as u32, sh as u32, rgba)
-        .ok_or_else(|| "ukuran frame decode tidak valid".to_string())?;
-    if keep_aspect {
-        Ok(resize(&src, tw, th, FilterType::Triangle))
-    } else {
-        let scale = (tw as f64 / sw as f64).max(th as f64 / sh as f64);
-        let nw = ((sw as f64 * scale).round() as u32).max(tw);
-        let nh = ((sh as f64 * scale).round() as u32).max(th);
-        let cover = resize(&src, nw, nh, FilterType::Triangle);
-        let x = (nw - tw) / 2;
-        let y = (nh - th) / 2;
-        Ok(crop_imm(&cover, x, y, tw, th).to_image())
+fn effective_fps_and_limit(seconds: u32) -> (u32, usize) {
+    let secs = seconds.clamp(1, 10);
+    let fps = if secs <= 7 { 10 } else { 8 };
+    let limit = ((secs * fps) as usize).clamp(1, MAX_ANIM_FRAMES);
+    (fps, limit)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn yuv420_to_target_rgba(
+    y_plane: &[u8],
+    u_plane: &[u8],
+    v_plane: &[u8],
+    sw: usize,
+    sh: usize,
+    ys: usize,
+    us: usize,
+    vs: usize,
+    tw: u32,
+    th: u32,
+    keep_aspect: bool,
+) -> VResult<Vec<u8>> {
+    if sw == 0 || sh == 0 || tw == 0 || th == 0 {
+        return Err("dimensi frame tidak valid".to_string());
     }
+    let cw = (sw + 1) / 2;
+    let ch = (sh + 1) / 2;
+    let min_y_len = (sh - 1).saturating_mul(ys).saturating_add(sw);
+    let min_u_len = (ch - 1).saturating_mul(us).saturating_add(cw);
+    let min_v_len = (ch - 1).saturating_mul(vs).saturating_add(cw);
+    if y_plane.len() < min_y_len || u_plane.len() < min_u_len || v_plane.len() < min_v_len {
+        return Err("ukuran buffer plane YUV tidak sesuai dimensi".to_string());
+    }
+
+    let tw_u = tw as usize;
+    let th_u = th as usize;
+    let (crop_x0, crop_y0, crop_w, crop_h) = if keep_aspect {
+        (0usize, 0usize, sw, sh)
+    } else if sw * th_u > tw_u * sh {
+        let cw_src = ((sh * tw_u) / th_u).clamp(1, sw);
+        ((sw - cw_src) / 2, 0, cw_src, sh)
+    } else {
+        let ch_src = ((sw * th_u) / tw_u).clamp(1, sh);
+        (0, (sh - ch_src) / 2, sw, ch_src)
+    };
+
+    // Precompute koordinat X sekali per frame agar inner loop bebas pembagian.
+    let mut x_map: Vec<(usize, usize, u32, usize)> = Vec::with_capacity(tw_u);
+    let crop_x0_fp = (crop_x0 as u64) << 16;
+    let crop_w_fp = (crop_w as u64) << 16;
+    for dx in 0..tw_u {
+        let sx_fp = crop_x0_fp + (dx as u64 * crop_w_fp) / (tw_u as u64);
+        let sx0 = ((sx_fp >> 16) as usize).min(sw - 1);
+        let sx1 = (sx0 + 1).min(sw - 1);
+        let fx = ((sx_fp >> 8) & 0xFF) as u32;
+        let cx = (sx0 >> 1).min(cw - 1);
+        x_map.push((sx0, sx1, fx, cx));
+    }
+
+    let mut out = vec![0u8; tw_u * th_u * 4];
+    let crop_y0_fp = (crop_y0 as u64) << 16;
+    let crop_h_fp = (crop_h as u64) << 16;
+
+    for dy in 0..th_u {
+        let sy_fp = crop_y0_fp + (dy as u64 * crop_h_fp) / (th_u as u64);
+        let sy0 = ((sy_fp >> 16) as usize).min(sh - 1);
+        let sy1 = (sy0 + 1).min(sh - 1);
+        let fy = ((sy_fp >> 8) & 0xFF) as u32;
+        let iy = 256 - fy;
+
+        let y_row0 = &y_plane[sy0 * ys..sy0 * ys + sw];
+        let y_row1 = &y_plane[sy1 * ys..sy1 * ys + sw];
+        let cy = (sy0 >> 1).min(ch - 1);
+        let u_row = &u_plane[cy * us..cy * us + cw];
+        let v_row = &v_plane[cy * vs..cy * vs + cw];
+        let dst_row = &mut out[dy * tw_u * 4..(dy + 1) * tw_u * 4];
+
+        for (dx, &(sx0, sx1, fx, cx)) in x_map.iter().enumerate() {
+            let ix = 256 - fx;
+            let y00 = y_row0[sx0] as u32;
+            let y10 = y_row0[sx1] as u32;
+            let y01 = y_row1[sx0] as u32;
+            let y11 = y_row1[sx1] as u32;
+            let y_interp =
+                (y00 * ix * iy + y10 * fx * iy + y01 * ix * fy + y11 * fx * fy + 32_768) >> 16;
+
+            let c = (y_interp as i32) - 16;
+            let d = (u_row[cx] as i32) - 128;
+            let e = (v_row[cx] as i32) - 128;
+
+            let r = ((298 * c + 409 * e + 128) >> 8).clamp(0, 255) as u8;
+            let g = ((298 * c - 100 * d - 208 * e + 128) >> 8).clamp(0, 255) as u8;
+            let b = ((298 * c + 516 * d + 128) >> 8).clamp(0, 255) as u8;
+
+            let off = dx * 4;
+            dst_row[off] = r;
+            dst_row[off + 1] = g;
+            dst_row[off + 2] = b;
+            dst_row[off + 3] = 255;
+        }
+    }
+
+    Ok(out)
+}
+
+fn frame_rgba(yuv: &DecodedYUV<'_>, tw: u32, th: u32, keep_aspect: bool) -> VResult<Vec<u8>> {
+    let (sw, sh) = yuv.dimensions();
+    let (ys, us, vs) = yuv.strides();
+    yuv420_to_target_rgba(
+        yuv.y(),
+        yuv.u(),
+        yuv.v(),
+        sw,
+        sh,
+        ys,
+        us,
+        vs,
+        tw,
+        th,
+        keep_aspect,
+    )
 }
 
 /// Decode H.264 dan encode animated WebP dengan retry kualitas untuk batas 1 MB.
@@ -165,7 +272,7 @@ fn frame_image(yuv: &DecodedYUV<'_>, tw: u32, th: u32, keep_aspect: bool) -> VRe
 pub fn convert(video_bytes: &[u8], info: VideoInfo) -> VResult<VideoSticker> {
     let (tw, th, keep_aspect) = target_dimensions(info.width, info.height);
     let seconds = info.seconds.clamp(1, 10);
-    let limit_frames = (seconds * TARGET_FPS) as usize;
+    let (target_fps, limit_frames) = effective_fps_and_limit(seconds);
 
     let mut reader = Mp4Reader::read_header(Cursor::new(video_bytes), video_bytes.len() as u64)
         .map_err(|e| format!("gagal membaca MP4: {e}"))?;
@@ -214,26 +321,24 @@ pub fn convert(video_bytes: &[u8], info: VideoInfo) -> VResult<VideoSticker> {
         .filter(|s| *s > 0.2)
         .unwrap_or(seconds as f64);
     let src_fps = sample_count as f64 / track_secs.max(0.2);
-    let mut step = (src_fps / TARGET_FPS as f64).round().max(1.0) as usize;
+    let mut step = (src_fps / target_fps as f64).round().max(1.0) as usize;
     if !src_fps.is_finite() || src_fps < 1.0 || src_fps > 240.0 {
         step = 1;
     }
     dbg(&format!(
-        "convert track={track_id} samples={sample_count} track_secs={track_secs:.2} src_fps={src_fps:.1} step={step} len_size={length_size} sps={} pps={}",
-        sps_list.len(),
-        pps_list.len()
+        "convert track={track_id} samples={sample_count} track_secs={track_secs:.2} src_fps={src_fps:.1} target_fps={target_fps} step={step} len_size={length_size}"
     ));
 
     let dec_config = DecoderConfig::new().flush_after_decode(Flush::NoFlush);
     let mut decoder = Decoder::with_api_config(OpenH264API::from_source(), dec_config)
         .map_err(|e| format!("gagal init decoder H.264: {e}"))?;
 
-    let mut frames: Vec<(RgbaImage, i32)> = Vec::with_capacity(limit_frames);
+    let mut frames: Vec<(Vec<u8>, i32)> = Vec::with_capacity(limit_frames);
     let mut decoded_idx = 0usize;
     let mut decode_errs = 0usize;
     let mut au_buf: Vec<u8> = Vec::new();
 
-    let mut push_yuv = |yuv: &DecodedYUV<'_>, frames: &mut Vec<(RgbaImage, i32)>| -> VResult<()> {
+    let mut push_yuv = |yuv: &DecodedYUV<'_>, frames: &mut Vec<(Vec<u8>, i32)>| -> VResult<()> {
         if decoded_idx % step != 0 {
             decoded_idx += 1;
             return Ok(());
@@ -242,9 +347,9 @@ pub fn convert(video_bytes: &[u8], info: VideoInfo) -> VResult<VideoSticker> {
             decoded_idx += 1;
             return Ok(());
         }
-        let img = frame_image(yuv, tw, th, keep_aspect)?;
-        let ts = (frames.len() as i32 * 1000) / TARGET_FPS as i32;
-        frames.push((img, ts));
+        let rgba = frame_rgba(yuv, tw, th, keep_aspect)?;
+        let ts = (frames.len() as i32 * 1000) / target_fps as i32;
+        frames.push((rgba, ts));
         decoded_idx += 1;
         Ok(())
     };
@@ -318,18 +423,21 @@ pub fn convert(video_bytes: &[u8], info: VideoInfo) -> VResult<VideoSticker> {
         return Err("tidak ada frame video yang berhasil di-decode".to_string());
     }
 
-    for quality in [45.0f32, 55.0, 62.0, 68.0] {
+    // Turunkan kualitas jika melebihi 1 MB, mulai dari method cepat (1) agar hemat CPU.
+    for (quality, method) in [(52.0f32, 1i32), (36.0, 1), (24.0, 2)] {
         let mut config = WebPConfig::new().map_err(|_| "gagal init WebPConfig".to_string())?;
         config.quality = quality;
-        config.method = 4;
+        config.method = method;
+        config.pass = 1;
+        config.preprocessing = 0;
         let mut encoder = AnimEncoder::new(tw, th, &config);
         encoder.set_loop_count(0);
-        for (img, ts) in &frames {
-            encoder.add_frame(AnimFrame::from_rgba(img.as_raw(), tw, th, *ts));
+        for (rgba, ts) in &frames {
+            encoder.add_frame(AnimFrame::from_rgba(rgba, tw, th, *ts));
         }
         let encoded = encoder.try_encode().map_err(|e| format!("encode WebP gagal: {e:?}"))?;
         let bytes = encoded.to_vec();
-        dbg(&format!("webp quality={quality} bytes={}", bytes.len()));
+        dbg(&format!("webp quality={quality} method={method} bytes={}", bytes.len()));
         if bytes.len() <= MAX_WEBP_BYTES {
             return Ok(VideoSticker {
                 bytes,
@@ -489,6 +597,9 @@ pub fn audio(video_bytes: &[u8], max_seconds: u32) -> VResult<SoundAudio> {
                         out_rate = info.sampleRate as u32;
                     }
                     let frames = info.frameSize as usize;
+                    if frames == 0 {
+                        break;
+                    }
                     let ch = (info.numChannels as usize).max(1);
                     let take = (frames * ch).min(pcm.len());
                     for f in 0..frames {
@@ -526,6 +637,7 @@ pub fn audio(video_bytes: &[u8], max_seconds: u32) -> VResult<SoundAudio> {
 
     let mut encoder =
         OpusEncoder::new(OPUS_RATE, Channels::Mono, Application::Audio).map_err(|e| format!("gagal init Opus: {e}"))?;
+    let _ = encoder.set_complexity(4);
     let mut packets: Vec<Vec<u8>> = Vec::new();
     for chunk in pcm48.chunks(FRAME_SAMPLES) {
         let mut frame = [0f32; FRAME_SAMPLES];
@@ -610,5 +722,24 @@ mod tests {
         let input = vec![0.0f32, 1.0];
         let out = resample_linear(&input, 24_000, 48_000);
         assert_eq!(out.len(), 4);
+    }
+
+    #[test]
+    fn yuv_direct_crop_and_scale_matches_target_size() {
+        let sw = 16usize;
+        let sh = 8usize;
+        let y = vec![235u8; sw * sh];
+        let u = vec![128u8; (sw / 2) * (sh / 2)];
+        let v = vec![128u8; (sw / 2) * (sh / 2)];
+        let rgba = yuv420_to_target_rgba(&y, &u, &v, sw, sh, sw, sw / 2, sw / 2, 10, 10, false)
+            .expect("valid yuv");
+        assert_eq!(rgba.len(), 10 * 10 * 4);
+        assert!(rgba[0] >= 250 && rgba[1] >= 250 && rgba[2] >= 250 && rgba[3] == 255);
+    }
+
+    #[test]
+    fn adaptive_fps_caps_total_frames() {
+        assert_eq!(effective_fps_and_limit(4), (10, 40));
+        assert_eq!(effective_fps_and_limit(10), (8, 80));
     }
 }

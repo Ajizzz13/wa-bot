@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use ab_glyph::{FontRef, PxScale};
 use image::codecs::webp::WebPEncoder;
 use image::imageops::{resize, FilterType};
@@ -277,6 +279,14 @@ fn build_sticker_message(
     message
 }
 
+enum VideoStickerPrep {
+    TooLong,
+    Ready {
+        sticker: sticker_video::VideoSticker,
+        sound: Option<sticker_video::SoundAudio>,
+    },
+}
+
 async fn send_sticker(
     ctx: &MessageContext,
     webp_bytes: Vec<u8>,
@@ -285,10 +295,31 @@ async fn send_sticker(
     width: u32,
     height: u32,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let upload = ctx
-        .client
-        .upload(webp_bytes, MediaType::Sticker, Default::default())
-        .await?;
+    let (sticker_upload_res, audio_upload_res) = tokio::join!(
+        tokio::time::timeout(
+            Duration::from_secs(45),
+            ctx.client
+                .upload(webp_bytes, MediaType::Sticker, Default::default()),
+        ),
+        async {
+            match sound {
+                Some(sound) => {
+                    let res = tokio::time::timeout(
+                        Duration::from_secs(30),
+                        ctx.client
+                            .upload(sound.bytes, MediaType::Audio, Default::default()),
+                    )
+                    .await;
+                    Some((res, sound.seconds))
+                }
+                None => None,
+            }
+        }
+    );
+
+    let upload = sticker_upload_res
+        .map_err(|_| "upload stiker ke WhatsApp timeout (45 detik)")?
+        .map_err(|e| format!("gagal upload stiker: {e}"))?;
 
     let mut sticker = wa::message::StickerMessage::default();
     sticker.url = Some(upload.url);
@@ -305,19 +336,17 @@ async fn send_sticker(
         sticker.is_animated = Some(true);
     }
 
-    let audio_upload = match sound {
-        Some(sound) => match ctx
-            .client
-            .upload(sound.bytes, MediaType::Audio, Default::default())
-            .await
-        {
-            Ok(upload) => Some((upload, sound.seconds)),
-            Err(err) => {
-                // Audio gagal diunggah: tetap kirim stiker animasi tanpa suara.
-                eprintln!("gagal upload audio stiker: {err}");
-                None
-            }
-        },
+    let audio_upload = match audio_upload_res {
+        Some((Ok(Ok(upload)), seconds)) => Some((upload, seconds)),
+        Some((Ok(Err(err)), _)) => {
+            // Audio gagal diunggah: tetap kirim stiker animasi tanpa suara.
+            eprintln!("gagal upload audio stiker: {err}");
+            None
+        }
+        Some((Err(_), _)) => {
+            eprintln!("upload audio stiker timeout (30 detik), kirim stiker tanpa suara");
+            None
+        }
         None => None,
     };
 
@@ -339,7 +368,9 @@ async fn send_sticker(
 
     let message = build_sticker_message(sticker, audio_message);
 
-    ctx.send_message(message).await?;
+    tokio::time::timeout(Duration::from_secs(30), ctx.send_message(message))
+        .await
+        .map_err(|_| "pengiriman stiker timeout (30 detik)")??;
     Ok(())
 }
 
@@ -375,80 +406,138 @@ impl Command for Sticker {
             let (top_opt, bot_opt) = parse_text_params(&text_args);
 
             let _ = ctx.react("⏳").await;
-            let _media_permit = bot
-                .media_permits
-                .clone()
-                .acquire_owned()
-                .await
-                .expect("media semaphore must remain open");
+            let _media_permit = match tokio::time::timeout(
+                Duration::from_secs(60),
+                bot.media_permits.clone().acquire_owned(),
+            )
+            .await
+            {
+                Ok(Ok(permit)) => permit,
+                Ok(Err(_)) => {
+                    let _ = ctx.react("❌").await;
+                    return Err("antrean media tertutup".into());
+                }
+                Err(_) => {
+                    let _ = ctx.react("❌").await;
+                    return Err("antrean proses media penuh (timeout 60 detik), silakan coba lagi".into());
+                }
+            };
             let _media_heap = super::MediaHeapGuard;
 
-            match media {
-                MediaTarget::Image(img) => {
-                    let image_bytes = ctx
-                        .client
-                        .download(img, DownloadLimits::default())
-                        .await?;
-                    let webp_bytes = convert_to_webp(
-                        &image_bytes,
-                        top_opt.as_deref(),
-                        bot_opt.as_deref(),
-                    )?;
-                    send_sticker(ctx, webp_bytes, false, None, 512, 512).await?;
-                }
-                MediaTarget::Video(vid, wa_seconds) => {
-                    let video_bytes = ctx
-                        .client
-                        .download(vid, DownloadLimits::default())
-                        .await?;
-                    let mut info = sticker_video::inspect(&video_bytes).map_err(|e| {
-                        Box::<dyn std::error::Error + Send + Sync>::from(e)
-                    })?;
-                    // Kontainer WhatsApp tidak selalu punya mvhd.duration yang valid;
-                    // metadata pesan biasanya lebih akurat untuk durasi.
-                    if let Some(s) = wa_seconds.filter(|s| *s > 0) {
-                        info.seconds = s.clamp(1, 60);
-                    }
-                    eprintln!("[StickerVideo] info: {}s {}x{} audio={}", info.seconds, info.width, info.height, info.has_audio);
-                    if info.seconds > 10 {
-                        ctx.reply_quoting("❌ Durasi video maksimal 10 detik untuk stiker.").await?;
-                        return Ok(());
-                    }
-                    let sticker = sticker_video::convert(&video_bytes, info).map_err(|e| {
-                        Box::<dyn std::error::Error + Send + Sync>::from(e)
-                    })?;
-                    let sound_secs = sticker.seconds.clamp(1, 10);
+            let work_res: Result<bool, Box<dyn std::error::Error + Send + Sync>> = async {
+                match media {
+                    MediaTarget::Image(img) => {
+                        let image_bytes = tokio::time::timeout(
+                            Duration::from_secs(60),
+                            ctx.client.download(img, DownloadLimits::default()),
+                        )
+                        .await
+                        .map_err(|_| "unduh gambar timeout (60 detik)")??;
 
-                    sticker_video::dbg("sticker: convert done, audio next");
-                    let sound = if mute || !info.has_audio {
-                        None
-                    } else {
-                        match sticker_video::audio(&video_bytes, sound_secs) {
-                            Ok(audio) => Some(audio),
-                            Err(e) => {
-                                sticker_video::dbg(&format!("audio failed: {e}"));
-                                eprintln!("gagal membuat audio stiker: {e}");
-                                None
+                        let webp_bytes = tokio::time::timeout(
+                            Duration::from_secs(45),
+                            tokio::task::spawn_blocking(move || {
+                                convert_to_webp(
+                                    &image_bytes,
+                                    top_opt.as_deref(),
+                                    bot_opt.as_deref(),
+                                )
+                            }),
+                        )
+                        .await
+                        .map_err(|_| "konversi stiker gambar timeout (45 detik)")?
+                        .map_err(|e| format!("task konversi gambar gagal: {e}"))??;
+
+                        send_sticker(ctx, webp_bytes, false, None, 512, 512).await?;
+                        Ok(true)
+                    }
+                    MediaTarget::Video(vid, wa_seconds) => {
+                        let video_bytes = tokio::time::timeout(
+                            Duration::from_secs(60),
+                            ctx.client.download(vid, DownloadLimits::default()),
+                        )
+                        .await
+                        .map_err(|_| "unduh video timeout (60 detik)")??;
+
+                        let prep = tokio::time::timeout(
+                            Duration::from_secs(90),
+                            tokio::task::spawn_blocking(move || -> Result<VideoStickerPrep, String> {
+                                let mut info = sticker_video::inspect(&video_bytes)?;
+                                // Kontainer WhatsApp tidak selalu punya mvhd.duration yang valid;
+                                // metadata pesan biasanya lebih akurat untuk durasi.
+                                if let Some(s) = wa_seconds.filter(|s| *s > 0) {
+                                    info.seconds = s.clamp(1, 60);
+                                }
+                                eprintln!(
+                                    "[StickerVideo] info: {}s {}x{} audio={}",
+                                    info.seconds, info.width, info.height, info.has_audio
+                                );
+                                if info.seconds > 10 {
+                                    return Ok(VideoStickerPrep::TooLong);
+                                }
+                                let sticker = sticker_video::convert(&video_bytes, info)?;
+                                let sound_secs = sticker.seconds.clamp(1, 10);
+
+                                sticker_video::dbg("sticker: convert done, audio next");
+                                let sound = if mute || !info.has_audio {
+                                    None
+                                } else {
+                                    match sticker_video::audio(&video_bytes, sound_secs) {
+                                        Ok(audio) => Some(audio),
+                                        Err(e) => {
+                                            sticker_video::dbg(&format!("audio failed: {e}"));
+                                            eprintln!("gagal membuat audio stiker: {e}");
+                                            None
+                                        }
+                                    }
+                                };
+                                Ok(VideoStickerPrep::Ready { sticker, sound })
+                            }),
+                        )
+                        .await
+                        .map_err(|_| "proses stiker video timeout (90 detik)")?
+                        .map_err(|e| format!("task stiker video gagal: {e}"))?
+                        .map_err(Box::<dyn std::error::Error + Send + Sync>::from)?;
+
+                        match prep {
+                            VideoStickerPrep::TooLong => {
+                                ctx.reply_quoting("❌ Durasi video maksimal 10 detik untuk stiker.").await?;
+                                Ok(false)
+                            }
+                            VideoStickerPrep::Ready { sticker, sound } => {
+                                sticker_video::dbg("sticker: sending");
+                                send_sticker(
+                                    ctx,
+                                    sticker.bytes,
+                                    true,
+                                    sound,
+                                    sticker.width,
+                                    sticker.height,
+                                )
+                                .await?;
+                                sticker_video::dbg("sticker: sent");
+                                Ok(true)
                             }
                         }
-                    };
-
-                    sticker_video::dbg("sticker: sending");
-                    send_sticker(
-                        ctx,
-                        sticker.bytes,
-                        true,
-                        sound,
-                        sticker.width,
-                        sticker.height,
-                    )
-                    .await?;
-                    sticker_video::dbg("sticker: sent");
+                    }
                 }
             }
+            .await;
 
-            let _ = ctx.react("✅").await;
-            Ok(())
+            match work_res {
+                Ok(true) => {
+                    let _ = ctx.react("✅").await;
+                    Ok(())
+                }
+                Ok(false) => {
+                    let _ = ctx.react("❌").await;
+                    Ok(())
+                }
+                Err(e) => {
+                    let _ = ctx.react("❌").await;
+                    Err(e)
+                }
+            }
         })
     }
 }
