@@ -13,6 +13,10 @@ use whatsapp_rust::wacore::download::MediaType;
 use super::{is_group_chat, normalize_phone_number, BotContext, BoxFut, Command, CommandResult};
 
 const SCORES_FILE: &str = "game_scores.json";
+
+fn scores_path() -> std::path::PathBuf {
+    crate::cli::data_file(SCORES_FILE)
+}
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36";
 
 static RNG_SEED: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
@@ -203,7 +207,7 @@ pub struct PlayerStats {
 
 fn load_scores() -> HashMap<String, PlayerStats> {
     let mut map = HashMap::new();
-    let Ok(content) = std::fs::read_to_string(SCORES_FILE) else {
+    let Ok(content) = std::fs::read_to_string(scores_path()) else {
         return map;
     };
     let Ok(val) = serde_json::from_str::<Value>(&content) else {
@@ -233,7 +237,7 @@ fn save_scores(scores: &HashMap<String, PlayerStats>) {
         );
     }
     if let Ok(text) = serde_json::to_string_pretty(&Value::Object(obj)) {
-        let _ = std::fs::write(SCORES_FILE, text);
+        let _ = std::fs::write(scores_path(), text);
     }
 }
 

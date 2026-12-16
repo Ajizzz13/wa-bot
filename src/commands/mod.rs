@@ -40,6 +40,10 @@ pub struct CommandMeta {
 
 const SETTINGS_FILE: &str = "bot_settings.json";
 
+fn settings_path() -> std::path::PathBuf {
+    crate::cli::data_file(SETTINGS_FILE)
+}
+
 pub fn normalize_phone_number(raw: &str) -> Option<String> {
     let mut digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
     if digits.is_empty() {
@@ -88,7 +92,7 @@ impl Default for BotSettings {
 fn load_settings() -> BotSettings {
     let mut st = BotSettings::default();
     let mut needs_persist = false;
-    if let Ok(content) = std::fs::read_to_string(SETTINGS_FILE) {
+    if let Ok(content) = std::fs::read_to_string(settings_path()) {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
             st.private_mode = val.get("private_mode").and_then(|v| v.as_bool()).unwrap_or(false);
             st.auto_update = val.get("auto_update").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -158,7 +162,7 @@ fn save_settings(st: &BotSettings) {
         "webhook_url": st.webhook_url,
     });
     if let Ok(j) = serde_json::to_string_pretty(&val) {
-        let _ = std::fs::write(SETTINGS_FILE, j);
+        let _ = std::fs::write(settings_path(), j);
     }
 }
 

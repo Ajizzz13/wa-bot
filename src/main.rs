@@ -136,6 +136,13 @@ fn execute_run(cfg: cli::RunConfig) -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    cli::set_active_data_dir(&cfg.data_dir);
+    if let Some(parent) = cfg.db_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+
     if cfg.workdir.is_dir() {
         let _ = std::env::set_current_dir(&cfg.workdir);
     }
@@ -210,8 +217,22 @@ fn main() {
 
 async fn run_bot_async(cfg: cli::RunConfig) -> Result<(), Box<dyn std::error::Error>> {
     let db = cfg.db_path;
+    eprintln!("data dir  : {}", cfg.data_dir.display());
     eprintln!("session db: {}", db.display());
     eprintln!("pid file  : {} (PID {})", cfg.pid_file.display(), std::process::id());
+
+    if !db.exists() {
+        if let Ok(cwd) = std::env::current_dir() {
+            if cwd != cfg.data_dir && cwd.join("whatsapp.db").exists() {
+                eprintln!(
+                    "[Info] Database baru akan dibuat di {}. Ditemukan 'whatsapp.db' lama di {} — pindahkan file data lama ke {} jika ingin melanjutkan sesi sebelumnya.",
+                    db.display(),
+                    cwd.display(),
+                    cfg.data_dir.display()
+                );
+            }
+        }
+    }
 
     let mem_monitor = cfg.memory_monitor;
     if mem_monitor {

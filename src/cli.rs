@@ -3,13 +3,17 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 
+static ACTIVE_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
+
 pub struct RunConfig {
     pub phone: Option<String>,
+    pub data_dir: PathBuf,
     pub db_path: PathBuf,
     pub pid_file: PathBuf,
     pub log_file: PathBuf,
@@ -27,6 +31,7 @@ pub struct StopConfig {
 
 pub struct RestartConfig {
     pub phone_override: Option<Option<String>>,
+    pub data_dir: Option<PathBuf>,
     pub db_path: Option<PathBuf>,
     pub pid_file: PathBuf,
     pub log_file: Option<PathBuf>,
@@ -41,6 +46,7 @@ pub struct StatusConfig {
 }
 
 pub struct LogsConfig {
+    pub data_dir: PathBuf,
     pub pid_file: PathBuf,
     pub log_file: Option<PathBuf>,
     pub lines: usize,
@@ -60,6 +66,7 @@ pub enum CliAction {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SavedState {
     phone: Option<String>,
+    data_dir: Option<PathBuf>,
     db_path: Option<PathBuf>,
     log_path: Option<PathBuf>,
     memory_monitor: bool,
@@ -103,25 +110,63 @@ pub fn clean_phone_digits(raw: &str) -> Option<String> {
     }
 }
 
-fn default_db_path() -> PathBuf {
+pub fn resolve_data_dir(explicit: Option<&Path>) -> PathBuf {
+    if let Some(dir) = explicit {
+        return absolutize_path(dir);
+    }
+    if let Some(env_dir) = std::env::var_os("WA_DATA_DIR").filter(|v| !v.is_empty()) {
+        return absolutize_path(Path::new(&env_dir));
+    }
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        return absolutize_path(Path::new(&xdg)).join("wabot");
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(home).join(".local").join("share").join("wabot");
+    }
+    absolutize_path(Path::new("wabot-data"))
+}
+
+pub fn set_active_data_dir(path: &Path) {
+    let abs = absolutize_path(path);
+    let _ = fs::create_dir_all(&abs);
+    let _ = ACTIVE_DATA_DIR.set(abs);
+}
+
+pub fn active_data_dir() -> PathBuf {
+    ACTIVE_DATA_DIR
+        .get()
+        .cloned()
+        .unwrap_or_else(|| resolve_data_dir(None))
+}
+
+pub fn data_file(name: &str) -> PathBuf {
+    let dir = active_data_dir();
+    let _ = fs::create_dir_all(&dir);
+    dir.join(name)
+}
+
+fn default_db_path(data_dir: &Path) -> PathBuf {
     std::env::var_os("WA_DB")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("whatsapp.db"))
+        .map(|p| absolutize_path(&p))
+        .unwrap_or_else(|| data_dir.join("whatsapp.db"))
 }
 
-fn default_pid_path() -> PathBuf {
+fn default_pid_path(data_dir: &Path) -> PathBuf {
     std::env::var_os("WA_PID_FILE")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("wabot.pid"))
+        .map(|p| absolutize_path(&p))
+        .unwrap_or_else(|| data_dir.join("wabot.pid"))
 }
 
-fn default_log_path() -> PathBuf {
+fn default_log_path(data_dir: &Path) -> PathBuf {
     std::env::var_os("WA_LOG_FILE")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("wabot.log"))
+        .map(|p| absolutize_path(&p))
+        .unwrap_or_else(|| data_dir.join("wabot.log"))
 }
 
 fn default_phone_env() -> Option<String> {
@@ -258,9 +303,10 @@ where
 
 fn parse_run_flags(slice: &[String], default_daemon: bool) -> Result<CliAction, String> {
     let mut phone = default_phone_env();
-    let mut db_path = default_db_path();
-    let mut pid_file = default_pid_path();
-    let mut log_file = default_log_path();
+    let mut data_dir_opt: Option<PathBuf> = None;
+    let mut db_path_opt: Option<PathBuf> = None;
+    let mut pid_file_opt: Option<PathBuf> = None;
+    let mut log_file_opt: Option<PathBuf> = None;
     let mut memory_monitor = false;
     let mut daemon = default_daemon;
     let mut daemon_child = false;
@@ -275,17 +321,21 @@ fn parse_run_flags(slice: &[String], default_daemon: bool) -> Result<CliAction, 
                     .ok_or_else(|| format!("Nomor telepon tidak valid: '{val}'"))?;
                 phone = Some(cleaned);
             }
+            "--data-dir" => {
+                let val = next_flag_value(flag, inline, &mut iter)?;
+                data_dir_opt = Some(PathBuf::from(val));
+            }
             "--db" => {
                 let val = next_flag_value(flag, inline, &mut iter)?;
-                db_path = PathBuf::from(val);
+                db_path_opt = Some(absolutize_path(Path::new(&val)));
             }
             "--pid-file" => {
                 let val = next_flag_value(flag, inline, &mut iter)?;
-                pid_file = PathBuf::from(val);
+                pid_file_opt = Some(absolutize_path(Path::new(&val)));
             }
             "--log-file" => {
                 let val = next_flag_value(flag, inline, &mut iter)?;
-                log_file = PathBuf::from(val);
+                log_file_opt = Some(absolutize_path(Path::new(&val)));
             }
             "-m" | "--memory" | "-mem" => {
                 memory_monitor = true;
@@ -309,11 +359,17 @@ fn parse_run_flags(slice: &[String], default_daemon: bool) -> Result<CliAction, 
         }
     }
 
+    let data_dir = resolve_data_dir(data_dir_opt.as_deref());
+    let db_path = db_path_opt.unwrap_or_else(|| default_db_path(&data_dir));
+    let pid_file = pid_file_opt.unwrap_or_else(|| default_pid_path(&data_dir));
+    let log_file = log_file_opt.unwrap_or_else(|| default_log_path(&data_dir));
+
     Ok(CliAction::Run(RunConfig {
         phone,
-        db_path: absolutize_path(&db_path),
-        pid_file: absolutize_path(&pid_file),
-        log_file: absolutize_path(&log_file),
+        data_dir,
+        db_path,
+        pid_file,
+        log_file,
         memory_monitor,
         daemon,
         daemon_child,
@@ -322,7 +378,8 @@ fn parse_run_flags(slice: &[String], default_daemon: bool) -> Result<CliAction, 
 }
 
 fn parse_stop_flags(slice: &[String]) -> Result<CliAction, String> {
-    let mut pid_file = default_pid_path();
+    let mut data_dir_opt: Option<PathBuf> = None;
+    let mut pid_file_opt: Option<PathBuf> = None;
     let mut force = false;
     let mut timeout_secs = 10u64;
 
@@ -330,9 +387,13 @@ fn parse_stop_flags(slice: &[String]) -> Result<CliAction, String> {
     while let Some(raw) = iter.next() {
         let (flag, inline) = split_flag(&raw);
         match flag {
+            "--data-dir" => {
+                let val = next_flag_value(flag, inline, &mut iter)?;
+                data_dir_opt = Some(PathBuf::from(val));
+            }
             "--pid-file" => {
                 let val = next_flag_value(flag, inline, &mut iter)?;
-                pid_file = PathBuf::from(val);
+                pid_file_opt = Some(absolutize_path(Path::new(&val)));
             }
             "-f" | "--force" | "-9" => {
                 force = true;
@@ -349,8 +410,11 @@ fn parse_stop_flags(slice: &[String]) -> Result<CliAction, String> {
         }
     }
 
+    let data_dir = resolve_data_dir(data_dir_opt.as_deref());
+    let pid_file = pid_file_opt.unwrap_or_else(|| default_pid_path(&data_dir));
+
     Ok(CliAction::Stop(StopConfig {
-        pid_file: absolutize_path(&pid_file),
+        pid_file,
         force,
         timeout_secs,
     }))
@@ -358,8 +422,9 @@ fn parse_stop_flags(slice: &[String]) -> Result<CliAction, String> {
 
 fn parse_restart_flags(slice: &[String]) -> Result<CliAction, String> {
     let mut phone_override: Option<Option<String>> = None;
+    let mut data_dir_opt: Option<PathBuf> = None;
     let mut db_path = None;
-    let mut pid_file = default_pid_path();
+    let mut pid_file_opt: Option<PathBuf> = None;
     let mut log_file = None;
     let mut memory_override = None;
     let mut foreground = false;
@@ -379,13 +444,17 @@ fn parse_restart_flags(slice: &[String]) -> Result<CliAction, String> {
             "--no-phone" => {
                 phone_override = Some(None);
             }
+            "--data-dir" => {
+                let val = next_flag_value(flag, inline, &mut iter)?;
+                data_dir_opt = Some(absolutize_path(Path::new(&val)));
+            }
             "--db" => {
                 let val = next_flag_value(flag, inline, &mut iter)?;
                 db_path = Some(absolutize_path(Path::new(&val)));
             }
             "--pid-file" => {
                 let val = next_flag_value(flag, inline, &mut iter)?;
-                pid_file = PathBuf::from(val);
+                pid_file_opt = Some(absolutize_path(Path::new(&val)));
             }
             "--log-file" => {
                 let val = next_flag_value(flag, inline, &mut iter)?;
@@ -418,10 +487,14 @@ fn parse_restart_flags(slice: &[String]) -> Result<CliAction, String> {
         }
     }
 
+    let resolved_dir = resolve_data_dir(data_dir_opt.as_deref());
+    let pid_file = pid_file_opt.unwrap_or_else(|| default_pid_path(&resolved_dir));
+
     Ok(CliAction::Restart(RestartConfig {
         phone_override,
+        data_dir: data_dir_opt,
         db_path,
-        pid_file: absolutize_path(&pid_file),
+        pid_file,
         log_file,
         memory_override,
         foreground,
@@ -431,27 +504,33 @@ fn parse_restart_flags(slice: &[String]) -> Result<CliAction, String> {
 }
 
 fn parse_status_flags(slice: &[String]) -> Result<CliAction, String> {
-    let mut pid_file = default_pid_path();
+    let mut data_dir_opt: Option<PathBuf> = None;
+    let mut pid_file_opt: Option<PathBuf> = None;
     let mut iter = slice.to_vec().into_iter().peekable();
     while let Some(raw) = iter.next() {
         let (flag, inline) = split_flag(&raw);
         match flag {
+            "--data-dir" => {
+                let val = next_flag_value(flag, inline, &mut iter)?;
+                data_dir_opt = Some(PathBuf::from(val));
+            }
             "--pid-file" => {
                 let val = next_flag_value(flag, inline, &mut iter)?;
-                pid_file = PathBuf::from(val);
+                pid_file_opt = Some(absolutize_path(Path::new(&val)));
             }
             other => {
                 return Err(format!("Opsi tidak dikenal untuk status: '{other}'"));
             }
         }
     }
-    Ok(CliAction::Status(StatusConfig {
-        pid_file: absolutize_path(&pid_file),
-    }))
+    let data_dir = resolve_data_dir(data_dir_opt.as_deref());
+    let pid_file = pid_file_opt.unwrap_or_else(|| default_pid_path(&data_dir));
+    Ok(CliAction::Status(StatusConfig { pid_file }))
 }
 
 fn parse_logs_flags(slice: &[String]) -> Result<CliAction, String> {
-    let mut pid_file = default_pid_path();
+    let mut data_dir_opt: Option<PathBuf> = None;
+    let mut pid_file_opt: Option<PathBuf> = None;
     let mut log_file = None;
     let mut lines = 50usize;
     let mut follow = false;
@@ -460,9 +539,13 @@ fn parse_logs_flags(slice: &[String]) -> Result<CliAction, String> {
     while let Some(raw) = iter.next() {
         let (flag, inline) = split_flag(&raw);
         match flag {
+            "--data-dir" => {
+                let val = next_flag_value(flag, inline, &mut iter)?;
+                data_dir_opt = Some(PathBuf::from(val));
+            }
             "--pid-file" => {
                 let val = next_flag_value(flag, inline, &mut iter)?;
-                pid_file = PathBuf::from(val);
+                pid_file_opt = Some(absolutize_path(Path::new(&val)));
             }
             "--log-file" => {
                 let val = next_flag_value(flag, inline, &mut iter)?;
@@ -483,8 +566,12 @@ fn parse_logs_flags(slice: &[String]) -> Result<CliAction, String> {
         }
     }
 
+    let data_dir = resolve_data_dir(data_dir_opt.as_deref());
+    let pid_file = pid_file_opt.unwrap_or_else(|| default_pid_path(&data_dir));
+
     Ok(CliAction::Logs(LogsConfig {
-        pid_file: absolutize_path(&pid_file),
+        data_dir,
+        pid_file,
         log_file,
         lines,
         follow,
@@ -506,9 +593,10 @@ pub fn print_help(topic: Option<&str>) {
                    {bin} start [OPSI]   Jalankan bot di background (daemon)\n\n\
                  OPSI:\n\
                    -p, --phone <NOMOR>    Nomor WhatsApp untuk pairing code (atau env WA_PHONE)\n\
-                       --db <PATH>        Path file SQLite sesi (default: WA_DB / whatsapp.db)\n\
-                       --pid-file <PATH>  Path file PID (default: WA_PID_FILE / wabot.pid)\n\
-                       --log-file <PATH>  Path file log daemon (default: WA_LOG_FILE / wabot.log)\n\
+                       --data-dir <PATH>  Folder data persisten (default: ~/.local/share/wabot)\n\
+                       --db <PATH>        Path file SQLite sesi (default: <data-dir>/whatsapp.db)\n\
+                       --pid-file <PATH>  Path file PID (default: <data-dir>/wabot.pid)\n\
+                       --log-file <PATH>  Path file log daemon (default: <data-dir>/wabot.log)\n\
                    -m, --memory           Aktifkan monitor penggunaan RAM realtime\n\
                    -d, --daemon           Jalankan di background (detached)\n\
                    -f, --foreground       Jalankan di foreground\n\
@@ -521,7 +609,8 @@ pub fn print_help(topic: Option<&str>) {
                  PENGGUNAAN:\n\
                    {bin} stop [OPSI]\n\n\
                  OPSI:\n\
-                       --pid-file <PATH>  Path file PID target (default: wabot.pid)\n\
+                       --data-dir <PATH>  Folder data persisten (default: ~/.local/share/wabot)\n\
+                       --pid-file <PATH>  Path file PID target (default: <data-dir>/wabot.pid)\n\
                        --timeout <DETIK>  Batas tunggu graceful shutdown sebelum SIGKILL (default: 10)\n\
                    -f, --force            Langsung hentikan paksa dengan SIGKILL\n\
                    -h, --help             Tampilkan bantuan ini"
@@ -538,8 +627,9 @@ pub fn print_help(topic: Option<&str>) {
                  OPSI:\n\
                    -p, --phone <NOMOR>    Override nomor pairing code\n\
                        --no-phone         Hapus nomor pairing dari konfigurasi restart\n\
+                       --data-dir <PATH>  Folder data persisten (default: ~/.local/share/wabot)\n\
                        --db <PATH>        Override path database SQLite\n\
-                       --pid-file <PATH>  Path file PID (default: wabot.pid)\n\
+                       --pid-file <PATH>  Path file PID (default: <data-dir>/wabot.pid)\n\
                        --log-file <PATH>  Override path file log daemon\n\
                    -m, --memory           Aktifkan monitor RAM\n\
                        --no-memory        Nonaktifkan monitor RAM\n\
@@ -554,7 +644,7 @@ pub fn print_help(topic: Option<&str>) {
             println!(
                 "{bin} {version} ({short_sha})\n\n\
                  PENGGUNAAN:\n\
-                   {bin} status [--pid-file <PATH>]"
+                   {bin} status [--data-dir <PATH>] [--pid-file <PATH>]"
             );
         }
         Some("logs") | Some("log") => {
@@ -563,8 +653,9 @@ pub fn print_help(topic: Option<&str>) {
                  PENGGUNAAN:\n\
                    {bin} logs [OPSI]\n\n\
                  OPSI:\n\
-                       --log-file <PATH>  Path file log (default: dari state atau wabot.log)\n\
-                       --pid-file <PATH>  Path file PID (default: wabot.pid)\n\
+                       --data-dir <PATH>  Folder data persisten (default: ~/.local/share/wabot)\n\
+                       --log-file <PATH>  Path file log (default: dari state atau <data-dir>/wabot.log)\n\
+                       --pid-file <PATH>  Path file PID (default: <data-dir>/wabot.pid)\n\
                    -n, --lines <JUMLAH>   Jumlah baris terakhir (default: 50)\n\
                    -f, --follow           Ikuti log secara realtime\n\
                    -h, --help             Tampilkan bantuan ini"
@@ -633,6 +724,7 @@ fn save_state(cfg: &RunConfig, pid: u32) {
     let val = serde_json::json!({
         "pid": pid,
         "phone": cfg.phone,
+        "data_dir": cfg.data_dir.to_string_lossy(),
         "db_path": cfg.db_path.to_string_lossy(),
         "log_path": cfg.log_file.to_string_lossy(),
         "pid_path": cfg.pid_file.to_string_lossy(),
@@ -653,6 +745,7 @@ fn load_state(pid_path: &Path) -> Option<SavedState> {
     let val: serde_json::Value = serde_json::from_str(&content).ok()?;
     Some(SavedState {
         phone: val.get("phone").and_then(|v| v.as_str()).map(|s| s.to_string()),
+        data_dir: val.get("data_dir").and_then(|v| v.as_str()).map(PathBuf::from),
         db_path: val.get("db_path").and_then(|v| v.as_str()).map(PathBuf::from),
         log_path: val.get("log_path").and_then(|v| v.as_str()).map(PathBuf::from),
         memory_monitor: val
@@ -792,6 +885,8 @@ pub fn start_daemon(cfg: &RunConfig) -> Result<(), String> {
     let exe_path = std::env::current_exe()
         .map_err(|e| format!("Gagal mendapatkan path binary saat ini: {e}"))?;
 
+    let _ = fs::create_dir_all(&cfg.data_dir);
+    ensure_parent_dir(&cfg.db_path);
     ensure_parent_dir(&cfg.log_file);
     ensure_parent_dir(&cfg.pid_file);
 
@@ -808,6 +903,8 @@ pub fn start_daemon(cfg: &RunConfig) -> Result<(), String> {
     cmd.current_dir(&cfg.workdir)
         .arg("run")
         .arg("--daemon-child")
+        .arg("--data-dir")
+        .arg(&cfg.data_dir)
         .arg("--db")
         .arg(&cfg.db_path)
         .arg("--pid-file")
@@ -880,6 +977,7 @@ pub fn start_daemon(cfg: &RunConfig) -> Result<(), String> {
     let bin = invoked_bin_name();
     println!("[+] Bot berjalan di background.");
     println!("    PID      : {child_pid}");
+    println!("    Data dir : {}", cfg.data_dir.display());
     println!("    Database : {}", cfg.db_path.display());
     println!("    PID file : {}", cfg.pid_file.display());
     println!("    Log file : {}", cfg.log_file.display());
@@ -988,17 +1086,23 @@ pub fn build_restart_run_config(cfg: &RestartConfig) -> RunConfig {
             .or_else(default_phone_env),
     };
 
+    let data_dir = cfg
+        .data_dir
+        .clone()
+        .or_else(|| saved.as_ref().and_then(|s| s.data_dir.clone()))
+        .unwrap_or_else(|| resolve_data_dir(None));
+
     let db_path = cfg
         .db_path
         .clone()
         .or_else(|| saved.as_ref().and_then(|s| s.db_path.clone()))
-        .unwrap_or_else(|| absolutize_path(&default_db_path()));
+        .unwrap_or_else(|| absolutize_path(&default_db_path(&data_dir)));
 
     let log_file = cfg
         .log_file
         .clone()
         .or_else(|| saved.as_ref().and_then(|s| s.log_path.clone()))
-        .unwrap_or_else(|| absolutize_path(&default_log_path()));
+        .unwrap_or_else(|| absolutize_path(&default_log_path(&data_dir)));
 
     let memory_monitor = cfg
         .memory_override
@@ -1012,6 +1116,7 @@ pub fn build_restart_run_config(cfg: &RestartConfig) -> RunConfig {
 
     RunConfig {
         phone,
+        data_dir,
         db_path,
         pid_file: cfg.pid_file.clone(),
         log_file,
@@ -1071,6 +1176,9 @@ pub fn show_status(cfg: &StatusConfig) {
                     let up = now_unix_secs().saturating_sub(started);
                     println!("Uptime   : {}", format_elapsed(up));
                 }
+                if let Some(ref dir) = st.data_dir {
+                    println!("Data dir : {}", dir.display());
+                }
                 if let Some(ref db) = st.db_path {
                     println!("Database : {}", db.display());
                 }
@@ -1094,6 +1202,9 @@ pub fn show_status(cfg: &StatusConfig) {
             println!("Status   : MATI (stopped)");
             println!("PID file : {}", cfg.pid_file.display());
             if let Some(ref st) = state {
+                if let Some(ref dir) = st.data_dir {
+                    println!("Data dir : {}", dir.display());
+                }
                 if let Some(ref db) = st.db_path {
                     println!("Last DB  : {}", db.display());
                 }
@@ -1108,7 +1219,7 @@ pub fn show_logs(cfg: &LogsConfig) -> Result<(), String> {
         .log_file
         .clone()
         .or_else(|| state.and_then(|s| s.log_path))
-        .unwrap_or_else(|| absolutize_path(&default_log_path()));
+        .unwrap_or_else(|| absolutize_path(&default_log_path(&cfg.data_dir)));
 
     if !log_path.exists() {
         return Err(format!("File log belum ada: {}", log_path.display()));
@@ -1264,5 +1375,36 @@ mod tests {
             state_path_for(Path::new("/tmp/custom_pid")),
             PathBuf::from("/tmp/custom_pid.state.json")
         );
+    }
+
+    #[test]
+    fn resolves_data_dir_regardless_of_flag_order() {
+        match parse_args_from(vec_s(&[
+            "start",
+            "--db",
+            "/tmp/custom.db",
+            "--data-dir",
+            "/tmp/wabot-test-data",
+        ]))
+        .expect("start with data-dir")
+        {
+            CliAction::Run(cfg) => {
+                assert_eq!(cfg.data_dir, PathBuf::from("/tmp/wabot-test-data"));
+                assert_eq!(cfg.db_path, PathBuf::from("/tmp/custom.db"));
+                assert_eq!(cfg.pid_file, PathBuf::from("/tmp/wabot-test-data/wabot.pid"));
+                assert_eq!(cfg.log_file, PathBuf::from("/tmp/wabot-test-data/wabot.log"));
+            }
+            _ => panic!("expected Run"),
+        }
+
+        match parse_args_from(vec_s(&["logs", "--data-dir=/tmp/wabot-logs-dir"]))
+            .expect("logs with data-dir")
+        {
+            CliAction::Logs(cfg) => {
+                assert_eq!(cfg.data_dir, PathBuf::from("/tmp/wabot-logs-dir"));
+                assert_eq!(cfg.pid_file, PathBuf::from("/tmp/wabot-logs-dir/wabot.pid"));
+            }
+            _ => panic!("expected Logs"),
+        }
     }
 }

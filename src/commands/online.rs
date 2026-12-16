@@ -8,6 +8,10 @@ use whatsapp_rust::Jid;
 use super::{is_owner, BotContext, BoxFut, Command, CommandResult};
 
 const SCHEDULE_FILE: &str = "online_schedules.json";
+
+fn schedule_path() -> std::path::PathBuf {
+    crate::cli::data_file(SCHEDULE_FILE)
+}
 const MIN_INTERVAL_SECS: u64 = 3 * 60;
 const MAX_INTERVAL_SECS: u64 = 24 * 60 * 60;
 
@@ -26,7 +30,7 @@ fn now_secs() -> u64 {
 }
 
 pub fn load_schedules() -> Vec<OnlineSchedule> {
-    let Ok(content) = std::fs::read_to_string(SCHEDULE_FILE) else {
+    let Ok(content) = std::fs::read_to_string(schedule_path()) else {
         return Vec::new();
     };
     let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) else {
@@ -61,7 +65,7 @@ pub fn save_schedules(list: &[OnlineSchedule]) {
         })
         .collect();
     if let Ok(j) = serde_json::to_string_pretty(&serde_json::Value::Array(arr)) {
-        let _ = std::fs::write(SCHEDULE_FILE, j);
+        let _ = std::fs::write(schedule_path(), j);
     }
 }
 

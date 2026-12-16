@@ -34,7 +34,7 @@ pub fn dbg(msg: &str) {
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open("/root/sticker-debug.log")
+        .open(crate::cli::data_file("sticker-debug.log"))
     {
         let _ = writeln!(f, "[{secs}] {msg}");
     }
