@@ -383,12 +383,21 @@ impl Command for Online {
                 return Ok(());
             }
 
+            let _ = ctx.react("⏳").await;
             match freefire_online::check_online(first).await {
                 Ok(res) => {
-                    ctx.reply_quoting(format_result(&res, false, None)).await?;
+                    if let Err(e) = ctx.reply_quoting(format_result(&res, false, None)).await {
+                        let _ = ctx.react("❌").await;
+                        return Err(e.into());
+                    }
+                    let _ = ctx.react("✅").await;
                 }
                 Err(e) => {
-                    ctx.reply_quoting(format!("⚠️ Gagal cek `{first}`: {e}")).await?;
+                    let send_res = ctx
+                        .reply_quoting(format!("⚠️ Gagal cek `{first}`: {e}"))
+                        .await;
+                    let _ = ctx.react("❌").await;
+                    send_res?;
                 }
             }
             Ok(())
