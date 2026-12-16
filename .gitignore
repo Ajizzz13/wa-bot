@@ -1,4 +1,7 @@
 /target
 *.db
 *.db-*
+*.pid
+*.state.json
+wabot.log
 .state-memory-mcp

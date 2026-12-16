@@ -1,12 +1,15 @@
+mod cli;
 mod commands;
 
-use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use commands::CommandRegistry;
 use whatsapp_rust::pair_code::PairCodeOptions;
 use whatsapp_rust::prelude::*;
+
+static MEMORY_MONITOR_ENABLED: AtomicBool = AtomicBool::new(false);
 
 pub fn bot_memory_stat() -> String {
     let mut rss_kb: Option<u64> = None;
@@ -58,34 +61,7 @@ pub fn media_memory_checkpoint(stage: &str) {
 }
 
 fn has_memory_flag() -> bool {
-    std::env::args().any(|arg| arg == "-m" || arg == "--memory" || arg == "-mem")
-}
-
-fn session_path() -> PathBuf {
-    std::env::var_os("WA_DB")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("whatsapp.db"))
-}
-
-fn get_phone_number() -> Option<String> {
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        if arg == "--phone" || arg == "-p" {
-            if let Some(val) = args.next() {
-                let cleaned: String = val.chars().filter(|c| c.is_ascii_digit()).collect();
-                if !cleaned.is_empty() {
-                    return Some(cleaned);
-                }
-            }
-        }
-    }
-    if let Ok(val) = std::env::var("WA_PHONE") {
-        let cleaned: String = val.chars().filter(|c| c.is_ascii_digit()).collect();
-        if !cleaned.is_empty() {
-            return Some(cleaned);
-        }
-    }
-    None
+    MEMORY_MONITOR_ENABLED.load(Ordering::Relaxed)
 }
 
 fn configure_memory_allocator() {
@@ -129,13 +105,115 @@ async fn log_inbound_message(ctx: &whatsapp_rust::bot::MessageContext, text: &st
 }
 
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    configure_memory_allocator();
-    let db = session_path();
-    eprintln!("session db: {}", db.display());
+async fn wait_for_shutdown_signal() -> &'static str {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => "SIGINT (Ctrl-C)",
+                    _ = sigterm.recv() => "SIGTERM",
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+                "SIGINT (Ctrl-C)"
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        "Ctrl-C"
+    }
+}
 
-    let mem_monitor = has_memory_flag();
+fn execute_run(cfg: cli::RunConfig) -> Result<(), Box<dyn std::error::Error>> {
+    if cfg.daemon {
+        cli::start_daemon(&cfg)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        return Ok(());
+    }
+
+    if cfg.workdir.is_dir() {
+        let _ = std::env::set_current_dir(&cfg.workdir);
+    }
+
+    let _pid_guard = cli::prepare_run_pid(&cfg)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+
+    configure_memory_allocator();
+    MEMORY_MONITOR_ENABLED.store(cfg.memory_monitor, Ordering::Relaxed);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(run_bot_async(cfg))
+}
+
+fn main() {
+    let action = match cli::parse_args_from(std::env::args().skip(1)) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    match action {
+        cli::CliAction::Help(topic) => {
+            cli::print_help(topic.as_deref());
+        }
+        cli::CliAction::Version => {
+            cli::print_version();
+        }
+        cli::CliAction::Status(cfg) => {
+            cli::show_status(&cfg);
+        }
+        cli::CliAction::Logs(cfg) => {
+            if let Err(e) = cli::show_logs(&cfg) {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            }
+        }
+        cli::CliAction::Stop(cfg) => {
+            if let Err(e) = cli::stop_bot(&cfg) {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            }
+        }
+        cli::CliAction::Restart(cfg) => {
+            let stop_cfg = cli::StopConfig {
+                pid_file: cfg.pid_file.clone(),
+                force: cfg.force,
+                timeout_secs: cfg.timeout_secs,
+            };
+            if let Err(e) = cli::stop_bot(&stop_cfg) {
+                eprintln!("Error saat menghentikan bot: {e}");
+                std::process::exit(1);
+            }
+            let run_cfg = cli::build_restart_run_config(&cfg);
+            if let Err(e) = execute_run(run_cfg) {
+                eprintln!("Error saat memulai ulang bot: {e}");
+                std::process::exit(1);
+            }
+        }
+        cli::CliAction::Run(cfg) => {
+            if let Err(e) = execute_run(cfg) {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+}
+
+async fn run_bot_async(cfg: cli::RunConfig) -> Result<(), Box<dyn std::error::Error>> {
+    let db = cfg.db_path;
+    eprintln!("session db: {}", db.display());
+    eprintln!("pid file  : {} (PID {})", cfg.pid_file.display(), std::process::id());
+
+    let mem_monitor = cfg.memory_monitor;
     if mem_monitor {
         eprintln!("[RAM Monitor] AKTIF: Logging usage RAM realtime (interval 5s & per pesan)");
         tokio::spawn(async {
@@ -150,7 +228,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let db_str = db.to_string_lossy();
     let store = SqliteStore::open(&db_str).await?;
 
-    let phone_opt = get_phone_number();
+    let phone_opt = cfg.phone;
     let registry = Arc::new(CommandRegistry::new(phone_opt.clone()));
     let reg = registry.clone();
 
@@ -278,8 +356,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         reason = &mut bot => {
             eprintln!("session ended: {reason:?}");
         }
-        _ = tokio::signal::ctrl_c() => {
-            eprintln!("ctrl-c, shutting down");
+        sig = wait_for_shutdown_signal() => {
+            eprintln!("[CLI] Menerima {sig}, menghentikan bot secara graceful...");
             tokio::time::timeout(Duration::from_secs(5), bot.shutdown())
                 .await
                 .ok();

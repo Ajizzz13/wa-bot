@@ -1,0 +1,1268 @@
+use std::ffi::OsString;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+
+pub struct RunConfig {
+    pub phone: Option<String>,
+    pub db_path: PathBuf,
+    pub pid_file: PathBuf,
+    pub log_file: PathBuf,
+    pub memory_monitor: bool,
+    pub daemon: bool,
+    pub daemon_child: bool,
+    pub workdir: PathBuf,
+}
+
+pub struct StopConfig {
+    pub pid_file: PathBuf,
+    pub force: bool,
+    pub timeout_secs: u64,
+}
+
+pub struct RestartConfig {
+    pub phone_override: Option<Option<String>>,
+    pub db_path: Option<PathBuf>,
+    pub pid_file: PathBuf,
+    pub log_file: Option<PathBuf>,
+    pub memory_override: Option<bool>,
+    pub foreground: bool,
+    pub force: bool,
+    pub timeout_secs: u64,
+}
+
+pub struct StatusConfig {
+    pub pid_file: PathBuf,
+}
+
+pub struct LogsConfig {
+    pub pid_file: PathBuf,
+    pub log_file: Option<PathBuf>,
+    pub lines: usize,
+    pub follow: bool,
+}
+
+pub enum CliAction {
+    Run(RunConfig),
+    Stop(StopConfig),
+    Restart(RestartConfig),
+    Status(StatusConfig),
+    Logs(LogsConfig),
+    Help(Option<String>),
+    Version,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SavedState {
+    phone: Option<String>,
+    db_path: Option<PathBuf>,
+    log_path: Option<PathBuf>,
+    memory_monitor: bool,
+    daemon: bool,
+    workdir: Option<PathBuf>,
+    started_at: Option<u64>,
+    exe_name: Option<String>,
+}
+
+pub struct PidGuard {
+    path: PathBuf,
+    pid: u32,
+}
+
+impl Drop for PidGuard {
+    fn drop(&mut self) {
+        if read_pid_file(&self.path) == Some(self.pid) {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+pub fn invoked_bin_name() -> String {
+    std::env::args_os()
+        .next()
+        .and_then(|s| {
+            Path::new(&s)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "wabot".to_string())
+}
+
+pub fn clean_phone_digits(raw: &str) -> Option<String> {
+    let cleaned: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+fn default_db_path() -> PathBuf {
+    std::env::var_os("WA_DB")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("whatsapp.db"))
+}
+
+fn default_pid_path() -> PathBuf {
+    std::env::var_os("WA_PID_FILE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("wabot.pid"))
+}
+
+fn default_log_path() -> PathBuf {
+    std::env::var_os("WA_LOG_FILE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("wabot.log"))
+}
+
+fn default_phone_env() -> Option<String> {
+    std::env::var("WA_PHONE")
+        .ok()
+        .and_then(|v| clean_phone_digits(&v))
+}
+
+fn current_workdir() -> PathBuf {
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+pub fn absolutize_path(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        current_workdir().join(path)
+    }
+}
+
+fn state_path_for(pid_path: &Path) -> PathBuf {
+    let abs = absolutize_path(pid_path);
+    if abs.extension().and_then(|e| e.to_str()) == Some("pid") {
+        abs.with_extension("state.json")
+    } else {
+        let mut s = OsString::from(abs.as_os_str());
+        s.push(".state.json");
+        PathBuf::from(s)
+    }
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn next_flag_value(
+    flag: &str,
+    inline: Option<String>,
+    args: &mut std::iter::Peekable<std::vec::IntoIter<String>>,
+) -> Result<String, String> {
+    if let Some(v) = inline {
+        if v.is_empty() {
+            return Err(format!("Nilai untuk flag '{flag}' tidak boleh kosong."));
+        }
+        return Ok(v);
+    }
+    match args.next() {
+        Some(v) if !v.is_empty() => Ok(v),
+        _ => Err(format!("Flag '{flag}' membutuhkan nilai argumen.")),
+    }
+}
+
+fn split_flag(arg: &str) -> (&str, Option<String>) {
+    if arg.starts_with("--") {
+        if let Some((k, v)) = arg.split_once('=') {
+            return (k, Some(v.to_string()));
+        }
+    }
+    (arg, None)
+}
+
+pub fn parse_args_from<I>(raw_args: I) -> Result<CliAction, String>
+where
+    I: IntoIterator<Item = String>,
+{
+    let args: Vec<String> = raw_args.into_iter().collect();
+    if args.is_empty() {
+        return parse_run_flags(&[], false);
+    }
+
+    let first = args[0].as_str();
+    match first {
+        "-h" | "--help" => Ok(CliAction::Help(None)),
+        "-V" | "--version" | "version" => {
+            if args.iter().skip(1).any(|a| a == "-h" || a == "--help") {
+                Ok(CliAction::Help(Some("version".to_string())))
+            } else {
+                Ok(CliAction::Version)
+            }
+        }
+        "help" => {
+            let topic = args.get(1).map(|s| s.to_lowercase());
+            Ok(CliAction::Help(topic))
+        }
+        "run" | "up" | "serve" => {
+            if args.iter().skip(1).any(|a| a == "-h" || a == "--help") {
+                return Ok(CliAction::Help(Some("run".to_string())));
+            }
+            parse_run_flags(&args[1..], false)
+        }
+        "start" => {
+            if args.iter().skip(1).any(|a| a == "-h" || a == "--help") {
+                return Ok(CliAction::Help(Some("start".to_string())));
+            }
+            parse_run_flags(&args[1..], true)
+        }
+        "stop" => {
+            if args.iter().skip(1).any(|a| a == "-h" || a == "--help") {
+                return Ok(CliAction::Help(Some("stop".to_string())));
+            }
+            parse_stop_flags(&args[1..])
+        }
+        "restart" => {
+            if args.iter().skip(1).any(|a| a == "-h" || a == "--help") {
+                return Ok(CliAction::Help(Some("restart".to_string())));
+            }
+            parse_restart_flags(&args[1..])
+        }
+        "status" | "info" | "ps" => {
+            if args.iter().skip(1).any(|a| a == "-h" || a == "--help") {
+                return Ok(CliAction::Help(Some("status".to_string())));
+            }
+            parse_status_flags(&args[1..])
+        }
+        "logs" | "log" => {
+            if args.iter().skip(1).any(|a| a == "-h" || a == "--help") {
+                return Ok(CliAction::Help(Some("logs".to_string())));
+            }
+            parse_logs_flags(&args[1..])
+        }
+        _ if first.starts_with('-') => {
+            // Kompatibilitas mundur: `wa-bot --phone 628xxx -m` berjalan sebagai `run`
+            parse_run_flags(&args, false)
+        }
+        other => Err(format!(
+            "Perintah tidak dikenal: '{other}'. Jalankan '{} --help' untuk daftar perintah.",
+            invoked_bin_name()
+        )),
+    }
+}
+
+fn parse_run_flags(slice: &[String], default_daemon: bool) -> Result<CliAction, String> {
+    let mut phone = default_phone_env();
+    let mut db_path = default_db_path();
+    let mut pid_file = default_pid_path();
+    let mut log_file = default_log_path();
+    let mut memory_monitor = false;
+    let mut daemon = default_daemon;
+    let mut daemon_child = false;
+
+    let mut iter = slice.to_vec().into_iter().peekable();
+    while let Some(raw) = iter.next() {
+        let (flag, inline) = split_flag(&raw);
+        match flag {
+            "-p" | "--phone" => {
+                let val = next_flag_value(flag, inline, &mut iter)?;
+                let cleaned = clean_phone_digits(&val)
+                    .ok_or_else(|| format!("Nomor telepon tidak valid: '{val}'"))?;
+                phone = Some(cleaned);
+            }
+            "--db" => {
+                let val = next_flag_value(flag, inline, &mut iter)?;
+                db_path = PathBuf::from(val);
+            }
+            "--pid-file" => {
+                let val = next_flag_value(flag, inline, &mut iter)?;
+                pid_file = PathBuf::from(val);
+            }
+            "--log-file" => {
+                let val = next_flag_value(flag, inline, &mut iter)?;
+                log_file = PathBuf::from(val);
+            }
+            "-m" | "--memory" | "-mem" => {
+                memory_monitor = true;
+            }
+            "--no-memory" => {
+                memory_monitor = false;
+            }
+            "-d" | "--daemon" | "--background" => {
+                daemon = true;
+            }
+            "-f" | "--foreground" => {
+                daemon = false;
+            }
+            "--daemon-child" => {
+                daemon = false;
+                daemon_child = true;
+            }
+            other => {
+                return Err(format!("Opsi tidak dikenal untuk run/start: '{other}'"));
+            }
+        }
+    }
+
+    Ok(CliAction::Run(RunConfig {
+        phone,
+        db_path: absolutize_path(&db_path),
+        pid_file: absolutize_path(&pid_file),
+        log_file: absolutize_path(&log_file),
+        memory_monitor,
+        daemon,
+        daemon_child,
+        workdir: current_workdir(),
+    }))
+}
+
+fn parse_stop_flags(slice: &[String]) -> Result<CliAction, String> {
+    let mut pid_file = default_pid_path();
+    let mut force = false;
+    let mut timeout_secs = 10u64;
+
+    let mut iter = slice.to_vec().into_iter().peekable();
+    while let Some(raw) = iter.next() {
+        let (flag, inline) = split_flag(&raw);
+        match flag {
+            "--pid-file" => {
+                let val = next_flag_value(flag, inline, &mut iter)?;
+                pid_file = PathBuf::from(val);
+            }
+            "-f" | "--force" | "-9" => {
+                force = true;
+            }
+            "--timeout" => {
+                let val = next_flag_value(flag, inline, &mut iter)?;
+                timeout_secs = val
+                    .parse::<u64>()
+                    .map_err(|_| format!("Nilai timeout tidak valid: '{val}'"))?;
+            }
+            other => {
+                return Err(format!("Opsi tidak dikenal untuk stop: '{other}'"));
+            }
+        }
+    }
+
+    Ok(CliAction::Stop(StopConfig {
+        pid_file: absolutize_path(&pid_file),
+        force,
+        timeout_secs,
+    }))
+}
+
+fn parse_restart_flags(slice: &[String]) -> Result<CliAction, String> {
+    let mut phone_override: Option<Option<String>> = None;
+    let mut db_path = None;
+    let mut pid_file = default_pid_path();
+    let mut log_file = None;
+    let mut memory_override = None;
+    let mut foreground = false;
+    let mut force = false;
+    let mut timeout_secs = 10u64;
+
+    let mut iter = slice.to_vec().into_iter().peekable();
+    while let Some(raw) = iter.next() {
+        let (flag, inline) = split_flag(&raw);
+        match flag {
+            "-p" | "--phone" => {
+                let val = next_flag_value(flag, inline, &mut iter)?;
+                let cleaned = clean_phone_digits(&val)
+                    .ok_or_else(|| format!("Nomor telepon tidak valid: '{val}'"))?;
+                phone_override = Some(Some(cleaned));
+            }
+            "--no-phone" => {
+                phone_override = Some(None);
+            }
+            "--db" => {
+                let val = next_flag_value(flag, inline, &mut iter)?;
+                db_path = Some(absolutize_path(Path::new(&val)));
+            }
+            "--pid-file" => {
+                let val = next_flag_value(flag, inline, &mut iter)?;
+                pid_file = PathBuf::from(val);
+            }
+            "--log-file" => {
+                let val = next_flag_value(flag, inline, &mut iter)?;
+                log_file = Some(absolutize_path(Path::new(&val)));
+            }
+            "-m" | "--memory" | "-mem" => {
+                memory_override = Some(true);
+            }
+            "--no-memory" => {
+                memory_override = Some(false);
+            }
+            "-d" | "--daemon" | "--background" => {
+                foreground = false;
+            }
+            "-f" | "--foreground" => {
+                foreground = true;
+            }
+            "--force" => {
+                force = true;
+            }
+            "--timeout" => {
+                let val = next_flag_value(flag, inline, &mut iter)?;
+                timeout_secs = val
+                    .parse::<u64>()
+                    .map_err(|_| format!("Nilai timeout tidak valid: '{val}'"))?;
+            }
+            other => {
+                return Err(format!("Opsi tidak dikenal untuk restart: '{other}'"));
+            }
+        }
+    }
+
+    Ok(CliAction::Restart(RestartConfig {
+        phone_override,
+        db_path,
+        pid_file: absolutize_path(&pid_file),
+        log_file,
+        memory_override,
+        foreground,
+        force,
+        timeout_secs,
+    }))
+}
+
+fn parse_status_flags(slice: &[String]) -> Result<CliAction, String> {
+    let mut pid_file = default_pid_path();
+    let mut iter = slice.to_vec().into_iter().peekable();
+    while let Some(raw) = iter.next() {
+        let (flag, inline) = split_flag(&raw);
+        match flag {
+            "--pid-file" => {
+                let val = next_flag_value(flag, inline, &mut iter)?;
+                pid_file = PathBuf::from(val);
+            }
+            other => {
+                return Err(format!("Opsi tidak dikenal untuk status: '{other}'"));
+            }
+        }
+    }
+    Ok(CliAction::Status(StatusConfig {
+        pid_file: absolutize_path(&pid_file),
+    }))
+}
+
+fn parse_logs_flags(slice: &[String]) -> Result<CliAction, String> {
+    let mut pid_file = default_pid_path();
+    let mut log_file = None;
+    let mut lines = 50usize;
+    let mut follow = false;
+
+    let mut iter = slice.to_vec().into_iter().peekable();
+    while let Some(raw) = iter.next() {
+        let (flag, inline) = split_flag(&raw);
+        match flag {
+            "--pid-file" => {
+                let val = next_flag_value(flag, inline, &mut iter)?;
+                pid_file = PathBuf::from(val);
+            }
+            "--log-file" => {
+                let val = next_flag_value(flag, inline, &mut iter)?;
+                log_file = Some(absolutize_path(Path::new(&val)));
+            }
+            "-n" | "--lines" => {
+                let val = next_flag_value(flag, inline, &mut iter)?;
+                lines = val
+                    .parse::<usize>()
+                    .map_err(|_| format!("Jumlah baris tidak valid: '{val}'"))?;
+            }
+            "-f" | "--follow" => {
+                follow = true;
+            }
+            other => {
+                return Err(format!("Opsi tidak dikenal untuk logs: '{other}'"));
+            }
+        }
+    }
+
+    Ok(CliAction::Logs(LogsConfig {
+        pid_file: absolutize_path(&pid_file),
+        log_file,
+        lines,
+        follow,
+    }))
+}
+
+pub fn print_help(topic: Option<&str>) {
+    let bin = invoked_bin_name();
+    let version = env!("CARGO_PKG_VERSION");
+    let sha = crate::commands::autoupdate::BUILD_SHA;
+    let short_sha = if sha.len() >= 7 { &sha[..7] } else { sha };
+
+    match topic {
+        Some("run") | Some("start") | Some("up") | Some("serve") => {
+            println!(
+                "{bin} {version} ({short_sha})\n\n\
+                 PENGGUNAAN:\n\
+                   {bin} run [OPSI]     Jalankan bot (default: foreground, tambah -d untuk daemon)\n\
+                   {bin} start [OPSI]   Jalankan bot di background (daemon)\n\n\
+                 OPSI:\n\
+                   -p, --phone <NOMOR>    Nomor WhatsApp untuk pairing code (atau env WA_PHONE)\n\
+                       --db <PATH>        Path file SQLite sesi (default: WA_DB / whatsapp.db)\n\
+                       --pid-file <PATH>  Path file PID (default: WA_PID_FILE / wabot.pid)\n\
+                       --log-file <PATH>  Path file log daemon (default: WA_LOG_FILE / wabot.log)\n\
+                   -m, --memory           Aktifkan monitor penggunaan RAM realtime\n\
+                   -d, --daemon           Jalankan di background (detached)\n\
+                   -f, --foreground       Jalankan di foreground\n\
+                   -h, --help             Tampilkan bantuan ini"
+            );
+        }
+        Some("stop") => {
+            println!(
+                "{bin} {version} ({short_sha})\n\n\
+                 PENGGUNAAN:\n\
+                   {bin} stop [OPSI]\n\n\
+                 OPSI:\n\
+                       --pid-file <PATH>  Path file PID target (default: wabot.pid)\n\
+                       --timeout <DETIK>  Batas tunggu graceful shutdown sebelum SIGKILL (default: 10)\n\
+                   -f, --force            Langsung hentikan paksa dengan SIGKILL\n\
+                   -h, --help             Tampilkan bantuan ini"
+            );
+        }
+        Some("restart") => {
+            println!(
+                "{bin} {version} ({short_sha})\n\n\
+                 PENGGUNAAN:\n\
+                   {bin} restart [OPSI]\n\n\
+                 DESKRIPSI:\n\
+                   Menghentikan proses bot yang sedang berjalan lalu menjalankannya kembali\n\
+                   dengan konfigurasi terakhir (nomor pairing, DB, log, monitor RAM).\n\n\
+                 OPSI:\n\
+                   -p, --phone <NOMOR>    Override nomor pairing code\n\
+                       --no-phone         Hapus nomor pairing dari konfigurasi restart\n\
+                       --db <PATH>        Override path database SQLite\n\
+                       --pid-file <PATH>  Path file PID (default: wabot.pid)\n\
+                       --log-file <PATH>  Override path file log daemon\n\
+                   -m, --memory           Aktifkan monitor RAM\n\
+                       --no-memory        Nonaktifkan monitor RAM\n\
+                   -d, --daemon           Jalankan ulang di background (default)\n\
+                   -f, --foreground       Jalankan ulang di foreground\n\
+                       --force            Paksa hentikan proses lama dengan SIGKILL\n\
+                       --timeout <DETIK>  Batas tunggu stop proses lama (default: 10)\n\
+                   -h, --help             Tampilkan bantuan ini"
+            );
+        }
+        Some("status") | Some("info") | Some("ps") => {
+            println!(
+                "{bin} {version} ({short_sha})\n\n\
+                 PENGGUNAAN:\n\
+                   {bin} status [--pid-file <PATH>]"
+            );
+        }
+        Some("logs") | Some("log") => {
+            println!(
+                "{bin} {version} ({short_sha})\n\n\
+                 PENGGUNAAN:\n\
+                   {bin} logs [OPSI]\n\n\
+                 OPSI:\n\
+                       --log-file <PATH>  Path file log (default: dari state atau wabot.log)\n\
+                       --pid-file <PATH>  Path file PID (default: wabot.pid)\n\
+                   -n, --lines <JUMLAH>   Jumlah baris terakhir (default: 50)\n\
+                   -f, --follow           Ikuti log secara realtime\n\
+                   -h, --help             Tampilkan bantuan ini"
+            );
+        }
+        _ => {
+            println!(
+                "{bin} {version} ({short_sha}) — WhatsApp Bot CLI\n\n\
+                 PENGGUNAAN:\n\
+                   {bin} <PERINTAH> [OPSI]\n\
+                   {bin} [OPSI_RUN]          (tanpa perintah: sama dengan '{bin} run')\n\n\
+                 PERINTAH:\n\
+                   run        Jalankan bot (foreground, atau tambah -d untuk background)\n\
+                   start      Jalankan bot di background (daemon)\n\
+                   stop       Hentikan bot yang sedang berjalan\n\
+                   restart    Restart bot (menghentikan lalu menyalakan ulang)\n\
+                   status     Cek status, PID, uptime, dan RAM bot\n\
+                   logs       Lihat atau ikuti log bot daemon\n\
+                   version    Tampilkan versi binary\n\
+                   help       Tampilkan pesan bantuan ini\n\n\
+                 CONTOH:\n\
+                   {bin} run --phone 628123456789\n\
+                   {bin} start --phone 628123456789 -m\n\
+                   {bin} status\n\
+                   {bin} logs -f\n\
+                   {bin} restart\n\
+                   {bin} stop\n\n\
+                 Jalankan '{bin} <PERINTAH> --help' untuk detail opsi tiap perintah."
+            );
+        }
+    }
+}
+
+pub fn print_version() {
+    let bin = invoked_bin_name();
+    let version = env!("CARGO_PKG_VERSION");
+    let sha = crate::commands::autoupdate::BUILD_SHA;
+    println!("{bin} {version} (build: {sha})");
+}
+
+fn ensure_parent_dir(path: &Path) {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(parent);
+        }
+    }
+}
+
+fn read_pid_file(path: &Path) -> Option<u32> {
+    let content = fs::read_to_string(path).ok()?;
+    content.trim().parse::<u32>().ok().filter(|&p| p > 0)
+}
+
+fn write_pid_file(path: &Path, pid: u32) -> Result<(), String> {
+    ensure_parent_dir(path);
+    fs::write(path, format!("{pid}\n"))
+        .map_err(|e| format!("Gagal menulis PID file {}: {e}", path.display()))
+}
+
+fn save_state(cfg: &RunConfig, pid: u32) {
+    let st_path = state_path_for(&cfg.pid_file);
+    ensure_parent_dir(&st_path);
+    let exe_name = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+    let val = serde_json::json!({
+        "pid": pid,
+        "phone": cfg.phone,
+        "db_path": cfg.db_path.to_string_lossy(),
+        "log_path": cfg.log_file.to_string_lossy(),
+        "pid_path": cfg.pid_file.to_string_lossy(),
+        "memory_monitor": cfg.memory_monitor,
+        "daemon": cfg.daemon || cfg.daemon_child,
+        "workdir": cfg.workdir.to_string_lossy(),
+        "started_at": now_unix_secs(),
+        "exe_name": exe_name,
+    });
+    if let Ok(json) = serde_json::to_string_pretty(&val) {
+        let _ = fs::write(&st_path, json);
+    }
+}
+
+fn load_state(pid_path: &Path) -> Option<SavedState> {
+    let st_path = state_path_for(pid_path);
+    let content = fs::read_to_string(st_path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&content).ok()?;
+    Some(SavedState {
+        phone: val.get("phone").and_then(|v| v.as_str()).map(|s| s.to_string()),
+        db_path: val.get("db_path").and_then(|v| v.as_str()).map(PathBuf::from),
+        log_path: val.get("log_path").and_then(|v| v.as_str()).map(PathBuf::from),
+        memory_monitor: val
+            .get("memory_monitor")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        daemon: val.get("daemon").and_then(|v| v.as_bool()).unwrap_or(false),
+        workdir: val.get("workdir").and_then(|v| v.as_str()).map(PathBuf::from),
+        started_at: val.get("started_at").and_then(|v| v.as_u64()),
+        exe_name: val.get("exe_name").and_then(|v| v.as_str()).map(|s| s.to_string()),
+    })
+}
+
+fn is_proc_zombie(pid: u32) -> bool {
+    let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    if let Some(pos) = stat.rfind(')') {
+        let rest = stat[pos + 1..].trim_start();
+        return rest.starts_with('Z');
+    }
+    false
+}
+
+#[cfg(unix)]
+fn is_raw_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if is_proc_zombie(pid) {
+        return false;
+    }
+    let ret = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if ret == 0 {
+        return true;
+    }
+    matches!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::EPERM)
+    )
+}
+
+#[cfg(not(unix))]
+fn is_raw_pid_alive(pid: u32) -> bool {
+    Path::new(&format!("/proc/{pid}")).exists() && !is_proc_zombie(pid)
+}
+
+fn process_matches_bot(pid: u32, exe_hint: Option<&str>) -> bool {
+    let cmdline_path = format!("/proc/{pid}/cmdline");
+    if let Ok(bytes) = fs::read(&cmdline_path) {
+        if !bytes.is_empty() {
+            let text = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+            if text.contains("wa-bot") || text.contains("wabot") {
+                return true;
+            }
+            if let Some(hint) = exe_hint {
+                if !hint.is_empty() && text.contains(&hint.to_ascii_lowercase()) {
+                    return true;
+                }
+            }
+            let cur_name = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()));
+            if let Some(name) = cur_name {
+                if text.contains(&name) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+    // Jika /proc/<pid>/cmdline tidak tersedia/tidak terbaca, percayai status sinyal OS
+    true
+}
+
+fn is_bot_pid_alive(pid: u32, exe_hint: Option<&str>) -> bool {
+    is_raw_pid_alive(pid) && process_matches_bot(pid, exe_hint)
+}
+
+pub fn prepare_run_pid(cfg: &RunConfig) -> Result<PidGuard, String> {
+    let self_pid = std::process::id();
+    let state = load_state(&cfg.pid_file);
+    let hint = state.as_ref().and_then(|s| s.exe_name.as_deref());
+
+    if let Some(existing_pid) = read_pid_file(&cfg.pid_file) {
+        if existing_pid != self_pid {
+            if is_bot_pid_alive(existing_pid, hint) {
+                let bin = invoked_bin_name();
+                return Err(format!(
+                    "Bot sudah berjalan (PID {existing_pid}). Gunakan '{bin} stop' atau '{bin} restart'."
+                ));
+            }
+            let _ = fs::remove_file(&cfg.pid_file);
+        }
+    }
+
+    write_pid_file(&cfg.pid_file, self_pid)?;
+    save_state(cfg, self_pid);
+    Ok(PidGuard {
+        path: cfg.pid_file.clone(),
+        pid: self_pid,
+    })
+}
+
+fn read_tail_lines(path: &Path, count: usize) -> Vec<String> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let Ok(file) = File::open(path) else {
+        return Vec::new();
+    };
+    let reader = BufReader::new(file);
+    let mut ring = std::collections::VecDeque::with_capacity(count);
+    for line in reader.lines().map_while(Result::ok) {
+        if ring.len() == count {
+            ring.pop_front();
+        }
+        ring.push_back(line);
+    }
+    ring.into_iter().collect()
+}
+
+pub fn start_daemon(cfg: &RunConfig) -> Result<(), String> {
+    let state = load_state(&cfg.pid_file);
+    let hint = state.as_ref().and_then(|s| s.exe_name.as_deref());
+
+    if let Some(existing_pid) = read_pid_file(&cfg.pid_file) {
+        if is_bot_pid_alive(existing_pid, hint) {
+            let bin = invoked_bin_name();
+            return Err(format!(
+                "Bot sudah berjalan (PID {existing_pid}). Gunakan '{bin} stop' atau '{bin} restart'."
+            ));
+        }
+        let _ = fs::remove_file(&cfg.pid_file);
+    }
+
+    let exe_path = std::env::current_exe()
+        .map_err(|e| format!("Gagal mendapatkan path binary saat ini: {e}"))?;
+
+    ensure_parent_dir(&cfg.log_file);
+    ensure_parent_dir(&cfg.pid_file);
+
+    let log_stdout = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&cfg.log_file)
+        .map_err(|e| format!("Gagal membuka log file {}: {e}", cfg.log_file.display()))?;
+    let log_stderr = log_stdout
+        .try_clone()
+        .map_err(|e| format!("Gagal menduplikasi handle log file: {e}"))?;
+
+    let mut cmd = Command::new(&exe_path);
+    cmd.current_dir(&cfg.workdir)
+        .arg("run")
+        .arg("--daemon-child")
+        .arg("--db")
+        .arg(&cfg.db_path)
+        .arg("--pid-file")
+        .arg(&cfg.pid_file)
+        .arg("--log-file")
+        .arg(&cfg.log_file);
+
+    if let Some(ref phone) = cfg.phone {
+        cmd.arg("--phone").arg(phone);
+    }
+    if cfg.memory_monitor {
+        cmd.arg("--memory");
+    }
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::from(log_stdout))
+        .stderr(Stdio::from(log_stderr));
+
+    #[cfg(unix)]
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Gagal menjalankan proses daemon: {e}"))?;
+    let child_pid = child.id();
+
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    let min_wait = Instant::now() + Duration::from_millis(450);
+
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let tail = read_tail_lines(&cfg.log_file, 15);
+                let mut msg = format!(
+                    "Proses bot langsung berhenti saat startup (status: {status})."
+                );
+                if !tail.is_empty() {
+                    msg.push_str("\nLog terakhir:\n");
+                    for line in tail {
+                        msg.push_str("  ");
+                        msg.push_str(&line);
+                        msg.push('\n');
+                    }
+                }
+                return Err(msg);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                return Err(format!("Gagal memeriksa status proses anak: {e}"));
+            }
+        }
+
+        let now = Instant::now();
+        if now >= min_wait && read_pid_file(&cfg.pid_file) == Some(child_pid) {
+            break;
+        }
+        if now >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let bin = invoked_bin_name();
+    println!("[+] Bot berjalan di background.");
+    println!("    PID      : {child_pid}");
+    println!("    Database : {}", cfg.db_path.display());
+    println!("    PID file : {}", cfg.pid_file.display());
+    println!("    Log file : {}", cfg.log_file.display());
+    if let Some(ref phone) = cfg.phone {
+        println!("    Pairing  : {phone} (cek '{bin} logs -f' untuk kode pairing)");
+    } else {
+        println!("    Log      : '{bin} logs -f'");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn send_signal(pid: u32, sig: libc::c_int) -> Result<(), String> {
+    let ret = unsafe { libc::kill(pid as libc::pid_t, sig) };
+    if ret == 0 {
+        Ok(())
+    } else {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ESRCH) {
+            Ok(())
+        } else {
+            Err(format!("Gagal mengirim sinyal ke PID {pid}: {err}"))
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn send_signal(pid: u32, _sig: i32) -> Result<(), String> {
+    Err(format!("Pengiriman sinyal ke PID {pid} hanya didukung di sistem Unix."))
+}
+
+pub fn stop_bot(cfg: &StopConfig) -> Result<bool, String> {
+    let state = load_state(&cfg.pid_file);
+    let hint = state.as_ref().and_then(|s| s.exe_name.as_deref());
+
+    let Some(pid) = read_pid_file(&cfg.pid_file) else {
+        println!(
+            "Bot tidak sedang berjalan (PID file tidak ditemukan: {}).",
+            cfg.pid_file.display()
+        );
+        return Ok(false);
+    };
+
+    if !is_bot_pid_alive(pid, hint) {
+        let _ = fs::remove_file(&cfg.pid_file);
+        println!(
+            "Bot tidak sedang berjalan (PID file usang untuk PID {pid} telah dibersihkan)."
+        );
+        return Ok(false);
+    }
+
+    #[cfg(unix)]
+    {
+        if cfg.force {
+            println!("Menghentikan paksa bot (PID {pid}) dengan SIGKILL...");
+            send_signal(pid, libc::SIGKILL)?;
+        } else {
+            println!("Menghentikan bot (PID {pid})...");
+            send_signal(pid, libc::SIGTERM)?;
+        }
+
+        let wait_secs = if cfg.force { 3 } else { cfg.timeout_secs };
+        let deadline = Instant::now() + Duration::from_secs(wait_secs);
+        while is_raw_pid_alive(pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        if is_raw_pid_alive(pid) {
+            if !cfg.force {
+                println!(
+                    "Graceful shutdown melewati batas {} detik, mengirim SIGKILL ke PID {pid}...",
+                    cfg.timeout_secs
+                );
+                send_signal(pid, libc::SIGKILL)?;
+                let kill_deadline = Instant::now() + Duration::from_secs(3);
+                while is_raw_pid_alive(pid) && Instant::now() < kill_deadline {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+            if is_raw_pid_alive(pid) {
+                return Err(format!("Proses PID {pid} masih belum berhenti."));
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        return Err("Perintah stop hanya didukung pada platform Unix/Linux/Termux.".to_string());
+    }
+
+    if read_pid_file(&cfg.pid_file) == Some(pid) {
+        let _ = fs::remove_file(&cfg.pid_file);
+    }
+    println!("[+] Bot (PID {pid}) berhasil dihentikan.");
+    Ok(true)
+}
+
+pub fn build_restart_run_config(cfg: &RestartConfig) -> RunConfig {
+    let saved = load_state(&cfg.pid_file);
+
+    let phone = match &cfg.phone_override {
+        Some(explicit) => explicit.clone(),
+        None => saved
+            .as_ref()
+            .and_then(|s| s.phone.clone())
+            .or_else(default_phone_env),
+    };
+
+    let db_path = cfg
+        .db_path
+        .clone()
+        .or_else(|| saved.as_ref().and_then(|s| s.db_path.clone()))
+        .unwrap_or_else(|| absolutize_path(&default_db_path()));
+
+    let log_file = cfg
+        .log_file
+        .clone()
+        .or_else(|| saved.as_ref().and_then(|s| s.log_path.clone()))
+        .unwrap_or_else(|| absolutize_path(&default_log_path()));
+
+    let memory_monitor = cfg
+        .memory_override
+        .unwrap_or_else(|| saved.as_ref().map(|s| s.memory_monitor).unwrap_or(false));
+
+    let workdir = saved
+        .as_ref()
+        .and_then(|s| s.workdir.clone())
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(current_workdir);
+
+    RunConfig {
+        phone,
+        db_path,
+        pid_file: cfg.pid_file.clone(),
+        log_file,
+        memory_monitor,
+        daemon: !cfg.foreground,
+        daemon_child: false,
+        workdir,
+    }
+}
+
+fn format_elapsed(secs: u64) -> String {
+    let days = secs / 86400;
+    let hours = (secs % 86400) / 3600;
+    let mins = (secs % 3600) / 60;
+    let rem = secs % 60;
+    let mut parts = Vec::new();
+    if days > 0 {
+        parts.push(format!("{days}h"));
+    }
+    if hours > 0 {
+        parts.push(format!("{hours}j"));
+    }
+    if mins > 0 {
+        parts.push(format!("{mins}m"));
+    }
+    parts.push(format!("{rem}d"));
+    parts.join(" ")
+}
+
+fn read_pid_rss(pid: u32) -> Option<String> {
+    let content = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    for line in content.lines() {
+        if line.starts_with("VmRSS:") {
+            let kb = line.split_whitespace().nth(1)?.parse::<u64>().ok()?;
+            return Some(format!("{:.1} MB ({kb} kB)", kb as f64 / 1024.0));
+        }
+    }
+    None
+}
+
+pub fn show_status(cfg: &StatusConfig) {
+    let state = load_state(&cfg.pid_file);
+    let hint = state.as_ref().and_then(|s| s.exe_name.as_deref());
+    let pid_opt = read_pid_file(&cfg.pid_file);
+
+    match pid_opt {
+        Some(pid) if is_bot_pid_alive(pid, hint) => {
+            println!("Status   : AKTIF (running)");
+            println!("PID      : {pid}");
+            if let Some(rss) = read_pid_rss(pid) {
+                println!("RAM      : {rss}");
+            }
+            if let Some(ref st) = state {
+                let mode = if st.daemon { "Daemon (background)" } else { "Foreground" };
+                println!("Mode     : {mode}");
+                if let Some(started) = st.started_at {
+                    let up = now_unix_secs().saturating_sub(started);
+                    println!("Uptime   : {}", format_elapsed(up));
+                }
+                if let Some(ref db) = st.db_path {
+                    println!("Database : {}", db.display());
+                }
+                if let Some(ref log) = st.log_path {
+                    if st.daemon {
+                        println!("Log file : {}", log.display());
+                    }
+                }
+                if let Some(ref phone) = st.phone {
+                    println!("Pairing  : {phone}");
+                }
+            }
+            println!("PID file : {}", cfg.pid_file.display());
+        }
+        Some(stale_pid) => {
+            let _ = fs::remove_file(&cfg.pid_file);
+            println!("Status   : MATI (stopped — PID file usang {stale_pid} dibersihkan)");
+            println!("PID file : {}", cfg.pid_file.display());
+        }
+        None => {
+            println!("Status   : MATI (stopped)");
+            println!("PID file : {}", cfg.pid_file.display());
+            if let Some(ref st) = state {
+                if let Some(ref db) = st.db_path {
+                    println!("Last DB  : {}", db.display());
+                }
+            }
+        }
+    }
+}
+
+pub fn show_logs(cfg: &LogsConfig) -> Result<(), String> {
+    let state = load_state(&cfg.pid_file);
+    let log_path = cfg
+        .log_file
+        .clone()
+        .or_else(|| state.and_then(|s| s.log_path))
+        .unwrap_or_else(|| absolutize_path(&default_log_path()));
+
+    if !log_path.exists() {
+        return Err(format!("File log belum ada: {}", log_path.display()));
+    }
+
+    let tail = read_tail_lines(&log_path, cfg.lines);
+    for line in &tail {
+        println!("{line}");
+    }
+
+    if !cfg.follow {
+        return Ok(());
+    }
+
+    let mut file = File::open(&log_path)
+        .map_err(|e| format!("Gagal membuka log {}: {e}", log_path.display()))?;
+    let mut pos = file
+        .seek(SeekFrom::End(0))
+        .map_err(|e| format!("Gagal membaca posisi akhir log: {e}"))?;
+
+    loop {
+        std::thread::sleep(Duration::from_millis(250));
+        let len = match fs::metadata(&log_path) {
+            Ok(m) => m.len(),
+            Err(_) => continue,
+        };
+
+        if len < pos {
+            if let Ok(new_file) = File::open(&log_path) {
+                file = new_file;
+                pos = 0;
+            }
+        }
+
+        if len > pos {
+            let _ = file.seek(SeekFrom::Start(pos));
+            let mut buf = Vec::new();
+            if file.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+                pos += buf.len() as u64;
+                let text = String::from_utf8_lossy(&buf);
+                print!("{text}");
+                let _ = std::io::stdout().flush();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vec_s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parses_run_stop_restart_commands() {
+        match parse_args_from(vec_s(&["run", "--phone", "62812345", "-m"])).expect("run") {
+            CliAction::Run(cfg) => {
+                assert_eq!(cfg.phone.as_deref(), Some("62812345"));
+                assert!(cfg.memory_monitor);
+                assert!(!cfg.daemon);
+            }
+            _ => panic!("expected Run"),
+        }
+
+        match parse_args_from(vec_s(&["start", "-p", "+62 812-345"])).expect("start") {
+            CliAction::Run(cfg) => {
+                assert_eq!(cfg.phone.as_deref(), Some("62812345"));
+                assert!(cfg.daemon);
+            }
+            _ => panic!("expected Run daemon"),
+        }
+
+        match parse_args_from(vec_s(&["stop", "--force", "--timeout=5"])).expect("stop") {
+            CliAction::Stop(cfg) => {
+                assert!(cfg.force);
+                assert_eq!(cfg.timeout_secs, 5);
+            }
+            _ => panic!("expected Stop"),
+        }
+
+        match parse_args_from(vec_s(&["restart", "--no-memory", "--no-phone", "-f"])).expect("restart") {
+            CliAction::Restart(cfg) => {
+                assert_eq!(cfg.memory_override, Some(false));
+                assert_eq!(cfg.phone_override, Some(None));
+                assert!(cfg.foreground);
+            }
+            _ => panic!("expected Restart"),
+        }
+    }
+
+    #[test]
+    fn preserves_legacy_flags_without_subcommand() {
+        match parse_args_from(vec_s(&["--phone", "628999", "-m"])).expect("legacy") {
+            CliAction::Run(cfg) => {
+                assert_eq!(cfg.phone.as_deref(), Some("628999"));
+                assert!(cfg.memory_monitor);
+                assert!(!cfg.daemon);
+            }
+            _ => panic!("expected Run"),
+        }
+
+        match parse_args_from(Vec::<String>::new()).expect("empty") {
+            CliAction::Run(cfg) => {
+                assert!(!cfg.daemon);
+            }
+            _ => panic!("expected Run"),
+        }
+    }
+
+    #[test]
+    fn parses_help_version_status_logs() {
+        assert!(matches!(
+            parse_args_from(vec_s(&["--help"])).expect("help"),
+            CliAction::Help(None)
+        ));
+        assert!(matches!(
+            parse_args_from(vec_s(&["restart", "--help"])).expect("restart help"),
+            CliAction::Help(Some(ref t)) if t == "restart"
+        ));
+        assert!(matches!(
+            parse_args_from(vec_s(&["version"])).expect("version"),
+            CliAction::Version
+        ));
+        assert!(matches!(
+            parse_args_from(vec_s(&["status"])).expect("status"),
+            CliAction::Status(_)
+        ));
+        match parse_args_from(vec_s(&["logs", "-n", "120", "-f"])).expect("logs") {
+            CliAction::Logs(cfg) => {
+                assert_eq!(cfg.lines, 120);
+                assert!(cfg.follow);
+            }
+            _ => panic!("expected Logs"),
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_command_and_flag() {
+        assert!(parse_args_from(vec_s(&["unknown"])).is_err());
+        assert!(parse_args_from(vec_s(&["run", "--invalid-flag"])).is_err());
+        assert!(parse_args_from(vec_s(&["stop", "--timeout", "abc"])).is_err());
+    }
+
+    #[test]
+    fn derives_state_path_from_pid_path() {
+        assert_eq!(
+            state_path_for(Path::new("/tmp/wabot.pid")),
+            PathBuf::from("/tmp/wabot.state.json")
+        );
+        assert_eq!(
+            state_path_for(Path::new("/tmp/custom_pid")),
+            PathBuf::from("/tmp/custom_pid.state.json")
+        );
+    }
+}
