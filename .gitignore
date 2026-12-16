@@ -5,3 +5,6 @@
 *.state.json
 wabot.log
 .state-memory-mcp
+/package.json
+/package-lock.json
+/node_modules

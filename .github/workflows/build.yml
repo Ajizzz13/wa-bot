@@ -63,10 +63,6 @@ jobs:
       RUSTC_WRAPPER: sccache
       SCCACHE_GHA_ENABLED: "true"
       WA_BOT_BUILD_SHA: ${{ github.sha }}
-      CC_x86_64_unknown_linux_musl: x86_64-linux-musl-gcc
-      CXX_x86_64_unknown_linux_musl: x86_64-linux-musl-g++
-      AR_x86_64_unknown_linux_musl: x86_64-linux-musl-ar
-      CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: x86_64-linux-musl-gcc
       RUSTFLAGS: "-C target-feature=+crt-static"
     steps:
       - uses: actions/checkout@v4
@@ -86,6 +82,24 @@ jobs:
         with:
           cache-on-failure: true
           shared-key: musl-x86_64
+
+      - name: Configure musl cross-compiler in PATH
+        run: |
+          MUSL_GCC="$(command -v x86_64-linux-musl-gcc || find /usr /opt -name 'x86_64-linux-musl-gcc' 2>/dev/null | head -n1 || true)"
+          if [ -z "$MUSL_GCC" ] || [ ! -x "$MUSL_GCC" ]; then
+            echo "ERROR: x86_64-linux-musl-gcc tidak ditemukan!"
+            echo "PATH=$PATH"
+            exit 1
+          fi
+          MUSL_BIN_DIR="$(dirname "$MUSL_GCC")"
+          echo "$MUSL_BIN_DIR" >> "$GITHUB_PATH"
+          echo "CC_x86_64_unknown_linux_musl=${MUSL_BIN_DIR}/x86_64-linux-musl-gcc" >> "$GITHUB_ENV"
+          echo "CXX_x86_64_unknown_linux_musl=${MUSL_BIN_DIR}/x86_64-linux-musl-g++" >> "$GITHUB_ENV"
+          echo "AR_x86_64_unknown_linux_musl=${MUSL_BIN_DIR}/x86_64-linux-musl-ar" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=${MUSL_BIN_DIR}/x86_64-linux-musl-gcc" >> "$GITHUB_ENV"
+          echo "Found musl toolchain in: $MUSL_BIN_DIR"
+          "$MUSL_GCC" --version
+          "${MUSL_BIN_DIR}/x86_64-linux-musl-g++" --version
 
       - name: Build (static musl)
         run: cargo build --release --target x86_64-unknown-linux-musl --bin wa-bot
