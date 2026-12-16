@@ -1,6 +1,6 @@
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Cursor, Read, Write};
-use std::path::Path;
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -15,9 +15,9 @@ pub struct YtMp3;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Ekstrak track audio AAC dari file MP4 menjadi M4A murni secara pure-Rust
-/// (tanpa re-encode dan tanpa bergantung pada ffmpeg di OS).
-fn remux_mp4_audio_pure_rust(src_path: &Path) -> Result<Vec<u8>, String> {
+/// Ekstrak track audio AAC dari file MP4 menjadi M4A murni secara pure-Rust ke file disk
+/// (tanpa re-encode, tanpa beban RAM penuh, dan tanpa bergantung pada ffmpeg di OS).
+fn remux_mp4_audio_pure_rust(src_path: &Path, out_path: &Path) -> Result<(), String> {
     let src_file = File::open(src_path).map_err(|e| format!("gagal membuka MP4: {e}"))?;
     let size = src_file
         .metadata()
@@ -60,11 +60,11 @@ fn remux_mp4_audio_pure_rust(src_path: &Path) -> Result<Vec<u8>, String> {
         found.ok_or_else(|| "track audio AAC tidak ditemukan di MP4".to_string())?
     };
 
-    let out_buf: Vec<u8> = Vec::with_capacity((size / 3).min(8 * 1024 * 1024) as usize);
-    let cursor = Cursor::new(out_buf);
+    let out_file = File::create(out_path).map_err(|e| format!("gagal membuat M4A: {e}"))?;
+    let writer = BufWriter::with_capacity(64 * 1024, out_file);
 
     let mut mp4_writer = mp4::Mp4Writer::write_start(
-        cursor,
+        writer,
         &mp4::Mp4Config {
             major_brand: str::parse("M4A ").unwrap_or(*mp4_reader.major_brand()),
             minor_version: mp4_reader.minor_version(),
@@ -103,11 +103,17 @@ fn remux_mp4_audio_pure_rust(src_path: &Path) -> Result<Vec<u8>, String> {
         .write_end()
         .map_err(|e| format!("gagal menutup M4A: {e}"))?;
 
-    let bytes = mp4_writer.into_writer().into_inner();
-    if bytes.is_empty() {
+    let mut writer = mp4_writer.into_writer();
+    writer
+        .flush()
+        .map_err(|e| format!("gagal flush M4A: {e}"))?;
+    drop(writer);
+
+    let out_len = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
+    if out_len == 0 {
         return Err("hasil remux M4A kosong".to_string());
     }
-    Ok(bytes)
+    Ok(())
 }
 
 /// Unduh stream Android MP4 ke file sementara (64 KB buffer), lalu remux ke M4A pure-Rust (~20-50 ms).
@@ -116,11 +122,12 @@ fn download_and_extract_m4a(
     agent: &ureq::Agent,
     stream_url: &str,
     user_agent: &str,
-) -> Result<(Vec<u8>, &'static str, &'static str), String> {
+) -> Result<(PathBuf, &'static str, &'static str), String> {
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
     let tmp_dir = std::env::temp_dir();
     let in_path = tmp_dir.join(format!("wabot_yt_{pid}_{seq}.mp4"));
+    let out_m4a = tmp_dir.join(format!("wabot_yt_{pid}_{seq}.m4a"));
 
     let mut resp = agent
         .get(stream_url)
@@ -162,33 +169,29 @@ fn download_and_extract_m4a(
     }
 
     // 1. Jalur utama: pure-Rust MP4 -> M4A remux (tanpa ffmpeg, ~20-50 ms)
-    match remux_mp4_audio_pure_rust(&in_path) {
-        Ok(m4a_bytes) => {
+    match remux_mp4_audio_pure_rust(&in_path, &out_m4a) {
+        Ok(()) => {
             let _ = std::fs::remove_file(&in_path);
-            return Ok((m4a_bytes, "audio/mp4", "M4A"));
+            return Ok((out_m4a, "audio/mp4", "M4A"));
         }
         Err(e) => {
+            let _ = std::fs::remove_file(&out_m4a);
             eprintln!("[ytmp3] pure-rust remux fallback ke ffmpeg: {e}");
         }
     }
 
     // 2. Fallback opsional: ffmpeg stream-copy AAC (-vn -c:a copy)
-    let out_m4a = tmp_dir.join(format!("wabot_yt_{pid}_{seq}.m4a"));
-    let m4a_ok = StdCommand::new("ffmpeg")
+    let mut ff_cmd = StdCommand::new("ffmpeg");
+    ff_cmd
         .args(["-y", "-loglevel", "error", "-i"])
         .arg(&in_path)
         .args(["-vn", "-c:a", "copy", "-movflags", "+faststart"])
-        .arg(&out_m4a)
-        .status()
-        .is_ok_and(|s| s.success());
+        .arg(&out_m4a);
+    let m4a_ok = super::run_command_status_timeout(&mut ff_cmd, std::time::Duration::from_secs(30));
 
     let _ = std::fs::remove_file(&in_path);
-    if m4a_ok {
-        let bytes = std::fs::read(&out_m4a).ok().filter(|b| !b.is_empty());
-        let _ = std::fs::remove_file(&out_m4a);
-        if let Some(b) = bytes {
-            return Ok((b, "audio/mp4", "M4A"));
-        }
+    if m4a_ok && std::fs::metadata(&out_m4a).map(|m| m.len()).unwrap_or(0) > 0 {
+        return Ok((out_m4a, "audio/mp4", "M4A"));
     }
     let _ = std::fs::remove_file(&out_m4a);
 
@@ -240,12 +243,12 @@ impl Command for YtMp3 {
 
             let agent = bot.http.clone();
             let vid_owned = video_id.clone();
-            let (title, audio_bytes, final_mime, fmt_label) = match tokio::task::spawn_blocking(
+            let (title, out_m4a, final_mime, fmt_label) = match tokio::task::spawn_blocking(
                 move || -> Result<_, String> {
                     let resolved = resolve_video_stream(&agent, &vid_owned)?;
-                    let (bytes, mime, label) =
+                    let (path, mime, label) =
                         download_and_extract_m4a(&agent, &resolved.url, resolved.user_agent)?;
-                    Ok((resolved.title, bytes, mime, label))
+                    Ok((resolved.title, path, mime, label))
                 },
             )
             .await
@@ -261,11 +264,15 @@ impl Command for YtMp3 {
                 }
             };
 
-            let size_mb = audio_bytes.len() as f64 / (1024.0 * 1024.0);
-            let upload = ctx
-                .client
-                .upload(audio_bytes, MediaType::Audio, Default::default())
-                .await?;
+            let upload = super::stream_file_and_upload(
+                &ctx.client,
+                out_m4a,
+                MAX_VIDEO_BYTES,
+                MediaType::Audio,
+                true,
+            )
+            .await?;
+            let size_mb = upload.file_length as f64 / (1024.0 * 1024.0);
 
             let mut audio = wa::message::AudioMessage::default();
             audio.url = Some(upload.url);

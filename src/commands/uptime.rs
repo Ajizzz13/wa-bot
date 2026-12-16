@@ -59,16 +59,10 @@ fn get_memory_info() -> Option<String> {
 }
 
 fn get_bot_rss() -> String {
-    if let Ok(content) = fs::read_to_string("/proc/self/status") {
-        for line in content.lines() {
-            if line.starts_with("VmRSS:") {
-                if let Some(v) = line.split_whitespace().nth(1).and_then(|v| v.parse::<f64>().ok()) {
-                    return format!("{:.1} MB", v / 1024.0);
-                }
-            }
-        }
+    match crate::read_proc_rss_anon_kb().0 {
+        Some(v) => format!("{:.1} MB", v as f64 / 1024.0),
+        None => "N/A".to_string(),
     }
-    "N/A".to_string()
 }
 
 impl Command for Uptime {

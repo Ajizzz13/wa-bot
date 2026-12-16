@@ -1,4 +1,5 @@
 use std::io::Cursor;
+use std::sync::LazyLock;
 
 use regex::Regex;
 use serde_json::Value;
@@ -361,9 +362,15 @@ fn try_native_info_api(agent: &ureq::Agent, pk: u64) -> Option<ExtractedIgPost> 
     parse_media_object(first)
 }
 
+static IG_OG_VIDEO_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"property="og:video(?::secure_url)?"\s+content="([^"]+)""#).expect("valid regex")
+});
+static IG_OG_IMAGE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"property="og:image"\s+content="([^"]+)""#).expect("valid regex")
+});
+
 fn extract_og_meta(html: &str) -> Option<ExtractedIgPost> {
-    let og_video_re = Regex::new(r#"property="og:video(?::secure_url)?"\s+content="([^"]+)""#).ok()?;
-    if let Some(caps) = og_video_re.captures(html) {
+    if let Some(caps) = IG_OG_VIDEO_RE.captures(html) {
         if let Some(m) = caps.get(1) {
             let url = html_unescape_url(m.as_str());
             if url.starts_with("http") {
@@ -381,8 +388,7 @@ fn extract_og_meta(html: &str) -> Option<ExtractedIgPost> {
         }
     }
 
-    let og_img_re = Regex::new(r#"property="og:image"\s+content="([^"]+)""#).ok()?;
-    if let Some(caps) = og_img_re.captures(html) {
+    if let Some(caps) = IG_OG_IMAGE_RE.captures(html) {
         if let Some(m) = caps.get(1) {
             let url = html_unescape_url(m.as_str());
             if url.starts_with("http") {
@@ -433,6 +439,7 @@ fn normalize_image_for_whatsapp(bytes: Vec<u8>) -> (Vec<u8>, &'static str) {
 
     if let Ok(img) = image::load_from_memory(&bytes) {
         let rgb = img.to_rgb8();
+        drop(img);
         let mut out = Vec::new();
         if rgb
             .write_to(&mut Cursor::new(&mut out), image::ImageFormat::Jpeg)

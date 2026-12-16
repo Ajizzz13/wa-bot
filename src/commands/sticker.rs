@@ -11,12 +11,9 @@ use whatsapp_rust::download::DownloadLimits;
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::wacore::download::MediaType;
 
-use super::{sticker_video, BotContext, BoxFut, Command, CommandResult};
+use super::{sticker_video, BotContext, BoxFut, Command, CommandResult, FONT_DATA};
 
 pub struct Sticker;
-
-// Font Roboto Condensed Bold di-embed langsung ke dalam biner (zero dependency ke OS)
-const FONT_DATA: &[u8] = include_bytes!("../../assets/RobotoCondensed-Bold.ttf");
 
 fn wrap_text(s: &str, max_chars_per_line: usize) -> String {
     let s = s.to_uppercase();
@@ -229,6 +226,7 @@ fn convert_to_webp(
         512,
         FilterType::CatmullRom,
     );
+    drop(dynamic_img);
 
     if top_text.is_some() || bot_text.is_some() {
         let font = FontRef::try_from_slice(FONT_DATA)?;

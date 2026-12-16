@@ -1,3 +1,5 @@
+use std::sync::LazyLock;
+
 use regex::Regex;
 use serde_json::Value;
 
@@ -18,10 +20,22 @@ struct ExtractedFbVideo {
     stream_url: String,
 }
 
-fn fetch_html(url: &str, ua: &str) -> Option<String> {
-    let agent: ureq::Agent = ureq::config::Config::builder()
-        .build()
-        .into();
+static FB_TITLE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"<title>(.*?)</title>").expect("valid regex"));
+static FBCDN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"video-[a-z0-9-]+\.xx\.fbcdn\.net\\?/o1/v/t2/f2/(m\d+)/[^"\\]+\.mp4[^"\\]*"#)
+        .expect("valid regex")
+});
+static FB_HD_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#""(?:playable_url_quality_hd|browser_native_hd_url|hd_src)":"(https://[^"]+)""#)
+        .expect("valid regex")
+});
+static FB_SD_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#""(?:playable_url|browser_native_sd_url|sd_src)":"(https://[^"]+)""#)
+        .expect("valid regex")
+});
+
+fn fetch_html(agent: &ureq::Agent, url: &str, ua: &str) -> Option<String> {
     let mut resp = agent
         .get(url)
         .header("User-Agent", ua)
@@ -42,9 +56,8 @@ fn clean_fb_url(raw: &str) -> String {
 }
 
 fn extract_title(html: &str) -> String {
-    Regex::new(r"<title>(.*?)</title>")
-        .ok()
-        .and_then(|re| re.captures(html))
+    FB_TITLE_RE
+        .captures(html)
         .and_then(|c| c.get(1))
         .map(|m| m.as_str().replace(" | Facebook", "").trim().to_string())
         .filter(|s| !s.is_empty())
@@ -55,9 +68,8 @@ fn extract_title(html: &str) -> String {
 /// Prioritas: m366/m420 (HD) > m412 (SD).
 fn extract_fbcdn_url(html: &str) -> Option<String> {
     // Pola broad: video-*.xx.fbcdn.net/.../mXXX/....mp4?...
-    let re = Regex::new(r#"video-[a-z0-9-]+\.xx\.fbcdn\.net\\?/o1/v/t2/f2/(m\d+)/[^"\\]+\.mp4[^"\\]*"#).ok()?;
     let mut best: Option<(u8, String)> = None; // (priority, url)
-    for caps in re.captures_iter(html) {
+    for caps in FBCDN_RE.captures_iter(html) {
         let quality = caps.get(1).map(|m| m.as_str()).unwrap_or("");
         let priority: u8 = match quality {
             "m366" | "m420" | "m441" => 0, // HD
@@ -74,10 +86,10 @@ fn extract_fbcdn_url(html: &str) -> Option<String> {
     best.map(|(_, u)| u)
 }
 
-fn try_extract_native(url: &str) -> Option<ExtractedFbVideo> {
+fn try_extract_native(agent: &ureq::Agent, url: &str) -> Option<ExtractedFbVideo> {
     // 1. Crawler UA (bekerja untuk share/r/ dan reel)
     for ua in [CRAWLER_UA, USER_AGENT] {
-        if let Some(html) = fetch_html(url, ua) {
+        if let Some(html) = fetch_html(agent, url, ua) {
             if let Some(stream_url) = extract_fbcdn_url(&html) {
                 return Some(ExtractedFbVideo {
                     title: extract_title(&html),
@@ -86,8 +98,7 @@ fn try_extract_native(url: &str) -> Option<ExtractedFbVideo> {
             }
             // fallback: regex lama untuk playable_url / hd_src
             let clean = html.replace(r"\u0025", "%").replace(r"\/", "/");
-            let hd_re = Regex::new(r#""(?:playable_url_quality_hd|browser_native_hd_url|hd_src)":"(https://[^"]+)""#).ok()?;
-            if let Some(caps) = hd_re.captures(&clean) {
+            if let Some(caps) = FB_HD_RE.captures(&clean) {
                 if let Some(m) = caps.get(1) {
                     return Some(ExtractedFbVideo {
                         title: extract_title(&html),
@@ -95,8 +106,7 @@ fn try_extract_native(url: &str) -> Option<ExtractedFbVideo> {
                     });
                 }
             }
-            let sd_re = Regex::new(r#""(?:playable_url|browser_native_sd_url|sd_src)":"(https://[^"]+)""#).ok()?;
-            if let Some(caps) = sd_re.captures(&clean) {
+            if let Some(caps) = FB_SD_RE.captures(&clean) {
                 if let Some(m) = caps.get(1) {
                     return Some(ExtractedFbVideo {
                         title: extract_title(&html),
@@ -109,12 +119,7 @@ fn try_extract_native(url: &str) -> Option<ExtractedFbVideo> {
     None
 }
 
-fn try_extract_fallback(url: &str) -> Option<ExtractedFbVideo> {
-    // Fallback menggunakan SnapSave resolver (vm-decode handled by caller via HTTP)
-    let agent: ureq::Agent = ureq::config::Config::builder()
-        .build()
-        .into();
-
+fn try_extract_fallback(agent: &ureq::Agent, url: &str) -> Option<ExtractedFbVideo> {
     let payload = serde_json::json!({
         "url": url,
         "videoQuality": "720"
@@ -144,9 +149,9 @@ fn try_extract_fallback(url: &str) -> Option<ExtractedFbVideo> {
 pub const FB_USER_AGENT: &str = USER_AGENT;
 
 /// Resolve URL stream video Facebook saja.
-pub fn resolve_facebook_video_url(url: &str) -> Result<String, String> {
-    let extracted = try_extract_native(url)
-        .or_else(|| try_extract_fallback(url))
+pub fn resolve_facebook_video_url(agent: &ureq::Agent, url: &str) -> Result<String, String> {
+    let extracted = try_extract_native(agent, url)
+        .or_else(|| try_extract_fallback(agent, url))
         .ok_or_else(|| "Gagal mengekstrak video Facebook. Pastikan video bersifat publik.".to_string())?;
     Ok(extracted.stream_url)
 }
@@ -188,9 +193,11 @@ impl Command for Facebook {
 
             {
                 let agent = bot.http.clone();
+                let ext_agent = bot.http.clone();
                 let url_owned = url.to_string();
                 let extracted = tokio::task::spawn_blocking(move || {
-                    try_extract_native(&url_owned).or_else(|| try_extract_fallback(&url_owned))
+                    try_extract_native(&ext_agent, &url_owned)
+                        .or_else(|| try_extract_fallback(&ext_agent, &url_owned))
                 })
                 .await
                 .ok()

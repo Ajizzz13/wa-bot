@@ -7,19 +7,10 @@ use super::{BotContext, BoxFut, Command, CommandResult};
 pub struct Ping;
 
 fn get_rss_mb() -> String {
-    let mut rss_mb = 0.0;
-
-    if let Ok(content) = std::fs::read_to_string("/proc/self/status") {
-        for line in content.lines() {
-            if line.starts_with("VmRSS:") {
-                if let Some(v) = line.split_whitespace().nth(1).and_then(|v| v.parse::<f64>().ok()) {
-                    rss_mb = v / 1024.0;
-                }
-                break;
-            }
-        }
-    }
-
+    let rss_mb = crate::read_proc_rss_anon_kb()
+        .0
+        .map(|kb| kb as f64 / 1024.0)
+        .unwrap_or(0.0);
     format!("{rss_mb:.1} MB")
 }
 

@@ -39,6 +39,7 @@ pub struct CommandMeta {
 }
 
 const SETTINGS_FILE: &str = "bot_settings.json";
+pub(crate) const FONT_DATA: &[u8] = include_bytes!("../../assets/RobotoCondensed-Bold.ttf");
 
 fn settings_path() -> std::path::PathBuf {
     crate::cli::data_file(SETTINGS_FILE)
@@ -362,7 +363,7 @@ impl BotContext {
     }
     pub fn store_view_once(&self, chat: String, msg: Arc<whatsapp_rust::prelude::wa::Message>) {
         if let Ok(mut g) = self.last_view_once.write() {
-            if g.len() > 100 {
+            if g.len() > 32 {
                 g.clear();
             }
             g.insert(chat, msg);
@@ -751,4 +752,199 @@ pub async fn stream_download_and_upload(
         .upload_stream(source, info, media_type)
         .await
         .map_err(|e| format!("gagal mengunggah media ke WhatsApp: {e}"))
+}
+
+/// Enkripsi file lokal secara streaming ke file sementara, lalu unggah ke CDN WhatsApp
+/// via `upload_stream` tanpa memuat payload penuh ke RAM.
+pub async fn stream_file_and_upload(
+    client: &Arc<whatsapp_rust::prelude::Client>,
+    src_path: std::path::PathBuf,
+    max_bytes: u64,
+    media_type: whatsapp_rust::wacore::download::MediaType,
+    delete_src: bool,
+) -> Result<whatsapp_rust::upload::UploadResponse, String> {
+    let (source, info) = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        use std::io::{BufReader, BufWriter, Read, Write};
+
+        struct SrcCleanup(Option<std::path::PathBuf>);
+        impl Drop for SrcCleanup {
+            fn drop(&mut self) {
+                if let Some(p) = self.0.take() {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+        let _src_guard = SrcCleanup(if delete_src { Some(src_path.clone()) } else { None });
+
+        let src_file = std::fs::File::open(&src_path)
+            .map_err(|e| format!("gagal membuka file media: {e}"))?;
+        let reader = BufReader::with_capacity(64 * 1024, src_file).take(max_bytes + 1);
+
+        let seq = STREAM_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = std::env::temp_dir().join(format!(
+            "wabot_enc_{}_{seq}.bin",
+            std::process::id()
+        ));
+
+        let file = std::fs::File::create(&tmp_path)
+            .map_err(|e| format!("gagal membuat file sementara: {e}"))?;
+        let mut writer = BufWriter::with_capacity(64 * 1024, file);
+
+        let enc_res =
+            whatsapp_rust::wacore::upload::encrypt_media_streaming(reader, &mut writer, media_type);
+        let info = match enc_res {
+            Ok(i) => i,
+            Err(e) => {
+                drop(writer);
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(format!("gagal mengenkripsi file media: {e}"));
+            }
+        };
+
+        if let Err(e) = writer.flush() {
+            drop(writer);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("gagal menulis file terenkripsi: {e}"));
+        }
+        drop(writer);
+
+        if info.file_length == 0 {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err("file media kosong".to_string());
+        }
+        if info.file_length > max_bytes {
+            let _ = std::fs::remove_file(&tmp_path);
+            let mb = max_bytes / (1024 * 1024);
+            return Err(format!("ukuran media melebihi batas {mb} MB"));
+        }
+
+        let enc_len = std::fs::metadata(&tmp_path)
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&tmp_path);
+                format!("gagal membaca metadata file: {e}")
+            })?
+            .len();
+
+        Ok((
+            TempEncryptedFile {
+                path: tmp_path,
+                len: enc_len,
+            },
+            info,
+        ))
+    })
+    .await
+    .map_err(|e| format!("task enkripsi media gagal: {e}"))??;
+
+    client
+        .upload_stream(source, info, media_type)
+        .await
+        .map_err(|e| format!("gagal mengunggah media ke WhatsApp: {e}"))
+}
+
+struct ChildProcessGuard(Option<std::process::Child>);
+
+impl ChildProcessGuard {
+    fn kill_and_wait(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for ChildProcessGuard {
+    fn drop(&mut self) {
+        self.kill_and_wait();
+    }
+}
+
+pub(crate) fn run_command_status_timeout(
+    cmd: &mut std::process::Command,
+    timeout: std::time::Duration,
+) -> bool {
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let Ok(child) = cmd.spawn() else {
+        return false;
+    };
+    let mut guard = ChildProcessGuard(Some(child));
+    let deadline = Instant::now() + timeout;
+    loop {
+        let Some(ref mut ch) = guard.0 else {
+            return false;
+        };
+        match ch.try_wait() {
+            Ok(Some(status)) => {
+                guard.0 = None;
+                return status.success();
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    guard.kill_and_wait();
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(_) => {
+                guard.kill_and_wait();
+                return false;
+            }
+        }
+    }
+}
+
+pub(crate) fn run_command_stdout_timeout(
+    cmd: &mut std::process::Command,
+    timeout: std::time::Duration,
+) -> Option<Vec<u8>> {
+    use std::io::Read;
+
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    let stdout_pipe = child.stdout.take();
+    let reader_handle = stdout_pipe.map(|pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.take(256 * 1024).read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let mut guard = ChildProcessGuard(Some(child));
+    let deadline = Instant::now() + timeout;
+    let success = loop {
+        let Some(ref mut ch) = guard.0 else {
+            break false;
+        };
+        match ch.try_wait() {
+            Ok(Some(status)) => {
+                guard.0 = None;
+                break status.success();
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    guard.kill_and_wait();
+                    break false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(_) => {
+                guard.kill_and_wait();
+                break false;
+            }
+        }
+    };
+
+    let bytes = reader_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    if success {
+        Some(bytes)
+    } else {
+        None
+    }
 }

@@ -906,11 +906,15 @@ async fn ensure_opentunnel_cli() -> Result<PathBuf, String> {
     }
 
     let path_env = extended_path();
-    let out = tokio::process::Command::new("sh")
+    let mut install_cmd = tokio::process::Command::new("sh");
+    install_cmd
         .args(["-c", "curl -fsSL https://opentunnel.xyz/install | sh"])
         .env("PATH", &path_env)
-        .output()
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(Duration::from_secs(60), install_cmd.output())
         .await
+        .map_err(|_| "instalasi OpenTunnel melewati batas waktu (60 detik)".to_string())?
         .map_err(|e| format!("gagal menjalankan installer OpenTunnel: {e}"))?;
 
     if !out.status.success() {
@@ -930,11 +934,14 @@ async fn provision_opentunnel_url(port: u16) -> Result<String, String> {
     let bin = ensure_opentunnel_cli().await?;
     let path_env = extended_path();
 
-    if let Ok(list_out) = tokio::process::Command::new(&bin)
+    let mut list_cmd = tokio::process::Command::new(&bin);
+    list_cmd
         .args(["route", "list"])
         .env("PATH", &path_env)
-        .output()
-        .await
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    if let Ok(Ok(list_out)) =
+        tokio::time::timeout(Duration::from_secs(15), list_cmd.output()).await
     {
         if list_out.status.success() {
             let combined = format!(
@@ -949,11 +956,15 @@ async fn provision_opentunnel_url(port: u16) -> Result<String, String> {
     }
 
     let target = format!("127.0.0.1:{port}");
-    let add_out = tokio::process::Command::new(&bin)
+    let mut add_cmd = tokio::process::Command::new(&bin);
+    add_cmd
         .args(["route", "add", &target, "--name", "@"])
         .env("PATH", &path_env)
-        .output()
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let add_out = tokio::time::timeout(Duration::from_secs(20), add_cmd.output())
         .await
+        .map_err(|_| "opentunnel route add melewati batas waktu (20 detik)".to_string())?
         .map_err(|e| format!("gagal menjalankan opentunnel route add: {e}"))?;
 
     let combined_add = format!(
@@ -965,11 +976,14 @@ async fn provision_opentunnel_url(port: u16) -> Result<String, String> {
         return Ok(format!("http://{host}"));
     }
 
-    if let Ok(list_out) = tokio::process::Command::new(&bin)
+    let mut list_cmd2 = tokio::process::Command::new(&bin);
+    list_cmd2
         .args(["route", "list"])
         .env("PATH", &path_env)
-        .output()
-        .await
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    if let Ok(Ok(list_out)) =
+        tokio::time::timeout(Duration::from_secs(15), list_cmd2.output()).await
     {
         let combined_list = format!(
             "{}\n{}",
@@ -1067,15 +1081,17 @@ async fn sync_github_secrets(url: Option<&str>, secret: &str) -> Result<(), Stri
 
     for (key, val) in pairs {
         let mut cmd = tokio::process::Command::new("gh");
-        cmd.args(["secret", "set", key, "-R", GITHUB_REPO, "--body", &val]);
+        cmd.args(["secret", "set", key, "-R", GITHUB_REPO, "--body", &val])
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true);
         if std::env::var_os("GH_CONFIG_DIR").is_none()
             && std::path::Path::new("/workspace/.config/gh").exists()
         {
             cmd.env("GH_CONFIG_DIR", "/workspace/.config/gh");
         }
-        let out = cmd
-            .output()
+        let out = tokio::time::timeout(Duration::from_secs(20), cmd.output())
             .await
+            .map_err(|_| format!("gh secret set {key} melewati batas waktu (20 detik)"))?
             .map_err(|e| format!("gh CLI tidak tersedia: {e}"))?;
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr).trim().to_string();

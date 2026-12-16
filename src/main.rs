@@ -16,19 +16,40 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 static MEMORY_MONITOR_ENABLED: AtomicBool = AtomicBool::new(false);
 
-pub fn bot_memory_stat() -> String {
-    let mut rss_kb: Option<u64> = None;
-    let mut anon_kb: Option<u64> = None;
+pub fn read_proc_rss_anon_kb() -> (Option<u64>, Option<u64>) {
+    use std::io::Read;
 
-    if let Ok(content) = std::fs::read_to_string("/proc/self/status") {
-        for line in content.lines() {
-            if line.starts_with("VmRSS:") {
-                rss_kb = line.split_whitespace().nth(1).and_then(|v| v.parse().ok());
-            } else if line.starts_with("RssAnon:") {
-                anon_kb = line.split_whitespace().nth(1).and_then(|v| v.parse().ok());
-            }
+    let mut buf = [0u8; 4096];
+    let Ok(mut file) = std::fs::File::open("/proc/self/status") else {
+        return (None, None);
+    };
+    let mut len = 0usize;
+    while len < buf.len() {
+        match file.read(&mut buf[len..]) {
+            Ok(0) => break,
+            Ok(n) => len += n,
+            Err(_) => break,
         }
     }
+
+    let mut rss_kb: Option<u64> = None;
+    let mut anon_kb: Option<u64> = None;
+    let text = String::from_utf8_lossy(&buf[..len]);
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            rss_kb = rest.split_whitespace().next().and_then(|v| v.parse().ok());
+        } else if let Some(rest) = line.strip_prefix("RssAnon:") {
+            anon_kb = rest.split_whitespace().next().and_then(|v| v.parse().ok());
+        }
+        if rss_kb.is_some() && anon_kb.is_some() {
+            break;
+        }
+    }
+    (rss_kb, anon_kb)
+}
+
+pub fn bot_memory_stat() -> String {
+    let (rss_kb, anon_kb) = read_proc_rss_anon_kb();
 
     match (rss_kb, anon_kb) {
         (Some(rss), Some(anon)) => {
@@ -70,23 +91,29 @@ fn has_memory_flag() -> bool {
 }
 
 fn configure_memory_allocator() {
-    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 2);
         libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024);
+        libc::mallopt(libc::M_TRIM_THRESHOLD, 64 * 1024);
     }
 }
 async fn log_inbound_message(ctx: &whatsapp_rust::bot::MessageContext, text: &str) {
-    let push_name = if ctx.info.push_name.trim().is_empty() {
-        "Anonim".to_string()
-    } else {
-        ctx.info.push_name.trim().to_string()
+    let push_name = {
+        let trimmed = ctx.info.push_name.trim();
+        if trimmed.is_empty() {
+            "Anonim"
+        } else {
+            trimmed
+        }
     };
 
     let sender = &ctx.info.source.sender;
-    let mut phone = sender.user_base().to_string();
-    if let Ok(Some(entry)) = ctx.client.get_lid_pn_entry(sender).await {
-        phone = entry.phone_number.to_string();
-    }
+    let lid_entry = ctx.client.get_lid_pn_entry(sender).await.ok().flatten();
+    let phone: &str = lid_entry
+        .as_ref()
+        .map(|entry| entry.phone_number.as_ref())
+        .unwrap_or_else(|| sender.user_base());
 
     let is_group = commands::is_group_chat(&ctx.info.source.chat);
     let mem = bot_memory_stat();
@@ -110,25 +137,55 @@ async fn log_inbound_message(ctx: &whatsapp_rust::bot::MessageContext, text: &st
 }
 
 
-async fn wait_for_shutdown_signal() -> &'static str {
+async fn wait_for_shutdown_signal(term_watcher: Option<cli::TerminalWatcher>) -> &'static str {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};
-        match signal(SignalKind::terminate()) {
-            Ok(mut sigterm) => {
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => "SIGINT (Ctrl-C)",
-                    _ = sigterm.recv() => "SIGTERM",
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        let mut sighup = if term_watcher.is_some() {
+            signal(SignalKind::hangup()).ok()
+        } else {
+            None
+        };
+
+        let term_fut = async {
+            match sigterm.as_mut() {
+                Some(s) => {
+                    let _ = s.recv().await;
                 }
+                None => std::future::pending::<()>().await,
             }
-            Err(_) => {
-                let _ = tokio::signal::ctrl_c().await;
-                "SIGINT (Ctrl-C)"
+        };
+        let hup_fut = async {
+            match sighup.as_mut() {
+                Some(s) => {
+                    let _ = s.recv().await;
+                }
+                None => std::future::pending::<()>().await,
             }
+        };
+        let disconnect_fut = async {
+            match term_watcher {
+                Some(watcher) => loop {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    if watcher.is_disconnected(true) {
+                        break;
+                    }
+                },
+                None => std::future::pending::<()>().await,
+            }
+        };
+
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => "SIGINT (Ctrl-C)",
+            _ = term_fut => "SIGTERM",
+            _ = hup_fut => "SIGHUP (terminal terputus)",
+            _ = disconnect_fut => "Terminal/SSH terputus",
         }
     }
     #[cfg(not(unix))]
     {
+        let _ = term_watcher;
         let _ = tokio::signal::ctrl_c().await;
         "Ctrl-C"
     }
@@ -140,6 +197,12 @@ fn execute_run(cfg: cli::RunConfig) -> Result<(), Box<dyn std::error::Error>> {
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
         return Ok(());
     }
+
+    if cfg.daemon_child {
+        cli::ignore_sighup();
+    }
+    let term_watcher = (!cfg.daemon_child && !cli::is_sighup_ignored())
+        .then(cli::TerminalWatcher::capture);
 
     cli::set_active_data_dir(&cfg.data_dir);
     if let Some(parent) = cfg.db_path.parent() {
@@ -159,9 +222,14 @@ fn execute_run(cfg: cli::RunConfig) -> Result<(), Box<dyn std::error::Error>> {
     MEMORY_MONITOR_ENABLED.store(cfg.memory_monitor, Ordering::Relaxed);
 
     let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(8)
+        .thread_keep_alive(Duration::from_secs(10))
         .enable_all()
         .build()?;
-    rt.block_on(run_bot_async(cfg))
+    let res = rt.block_on(run_bot_async(cfg, term_watcher));
+    rt.shutdown_timeout(Duration::from_secs(2));
+    res
 }
 
 fn main() {
@@ -232,7 +300,10 @@ fn main() {
     }
 }
 
-async fn run_bot_async(cfg: cli::RunConfig) -> Result<(), Box<dyn std::error::Error>> {
+async fn run_bot_async(
+    cfg: cli::RunConfig,
+    term_watcher: Option<cli::TerminalWatcher>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let db = cfg.db_path;
     eprintln!("data dir  : {}", cfg.data_dir.display());
     eprintln!("session db: {}", db.display());
@@ -399,7 +470,7 @@ async fn run_bot_async(cfg: cli::RunConfig) -> Result<(), Box<dyn std::error::Er
         reason = &mut bot => {
             eprintln!("session ended: {reason:?}");
         }
-        sig = wait_for_shutdown_signal() => {
+        sig = wait_for_shutdown_signal(term_watcher) => {
             eprintln!("[CLI] Menerima {sig}, menghentikan bot secara graceful...");
             tokio::time::timeout(Duration::from_secs(5), bot.shutdown())
                 .await

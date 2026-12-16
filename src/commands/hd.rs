@@ -1,4 +1,5 @@
-use std::io::Cursor;
+use std::io::{Cursor, Write};
+use std::sync::LazyLock;
 
 use regex::Regex;
 use serde_json::Value;
@@ -52,15 +53,28 @@ fn extract_target_image(msg: &wa::Message) -> Option<&wa::message::ImageMessage>
     None
 }
 
+static ILOVEIMG_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#""token"\s*:\s*"([^"]+)""#).expect("valid regex")
+});
+static ILOVEIMG_TASK_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"taskId\s*=\s*['"]([^'"]+)['"]"#).expect("valid regex")
+});
+static ILOVEIMG_SERVERS_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#""servers"\s*:\s*(\[[^\]]+\])"#).expect("valid regex")
+});
+
 fn parse_iloveimg_session(html: &str) -> Option<IloveImgSession> {
-    let tok_re = Regex::new(r#""token"\s*:\s*"([^"]+)""#).ok()?;
-    let token = tok_re.captures(html)?.get(1)?.as_str().to_string();
-
-    let task_re = Regex::new(r#"taskId\s*=\s*['"]([^'"]+)['"]"#).ok()?;
-    let task_id = task_re.captures(html)?.get(1)?.as_str().to_string();
-
-    let srv_re = Regex::new(r#""servers"\s*:\s*(\[[^\]]+\])"#).ok()?;
-    let srv_json = srv_re.captures(html)?.get(1)?.as_str();
+    let token = ILOVEIMG_TOKEN_RE
+        .captures(html)?
+        .get(1)?
+        .as_str()
+        .to_string();
+    let task_id = ILOVEIMG_TASK_RE
+        .captures(html)?
+        .get(1)?
+        .as_str()
+        .to_string();
+    let srv_json = ILOVEIMG_SERVERS_RE.captures(html)?.get(1)?.as_str();
     let servers: Vec<String> = serde_json::from_str(srv_json).ok()?;
     let server = servers.into_iter().next()?;
 
@@ -76,26 +90,26 @@ fn build_multipart(
     fields: &[(&str, &str)],
     file: Option<(&str, &str, &str, &[u8])>,
 ) -> Vec<u8> {
-    let mut body = Vec::new();
+    let cap = fields.len() * (boundary.len() + 64)
+        + file.map_or(0, |(_, _, _, data)| data.len() + boundary.len() + 128)
+        + boundary.len()
+        + 8;
+    let mut body = Vec::with_capacity(cap);
     for &(name, val) in fields {
-        body.extend_from_slice(
-            format!(
-                "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{val}\r\n"
-            )
-            .as_bytes(),
+        let _ = write!(
+            body,
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{val}\r\n"
         );
     }
     if let Some((field_name, filename, content_type, data)) = file {
-        body.extend_from_slice(
-            format!(
-                "--{boundary}\r\nContent-Disposition: form-data; name=\"{field_name}\"; filename=\"{filename}\"\r\nContent-Type: {content_type}\r\n\r\n"
-            )
-            .as_bytes(),
+        let _ = write!(
+            body,
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"{field_name}\"; filename=\"{filename}\"\r\nContent-Type: {content_type}\r\n\r\n"
         );
         body.extend_from_slice(data);
         body.extend_from_slice(b"\r\n");
     }
-    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    let _ = write!(body, "--{boundary}--\r\n");
     body
 }
 
@@ -108,6 +122,7 @@ fn normalize_input_image(bytes: Vec<u8>) -> (Vec<u8>, &'static str, &'static str
     }
     if let Ok(img) = image::load_from_memory(&bytes) {
         let rgb = img.to_rgb8();
+        drop(img);
         let mut out = Vec::new();
         if rgb
             .write_to(&mut Cursor::new(&mut out), image::ImageFormat::Jpeg)
@@ -150,6 +165,8 @@ fn upscale_via_iloveimg(
 
     let session = parse_iloveimg_session(&html)
         .ok_or_else(|| "gagal membaca sesi dari layanan upscale".to_string())?;
+    drop(html);
+    drop(page_resp);
 
     let base = format!("https://{}.iloveimg.com", session.server);
     let auth = format!("Bearer {}", session.token);

@@ -415,6 +415,12 @@ pub fn convert(video_bytes: &[u8], info: VideoInfo) -> VResult<VideoSticker> {
         }
     }
 
+    drop(decoder);
+    drop(reader);
+    drop(au_buf);
+    drop(sps_list);
+    drop(pps_list);
+
     dbg(&format!(
         "decoded frames={} decoded_idx={decoded_idx} decode_errs={decode_errs}",
         frames.len()
@@ -576,10 +582,12 @@ pub fn audio(video_bytes: &[u8], max_seconds: u32) -> VResult<SoundAudio> {
     }
     dbg("audio fdk ready");
 
-    let mut mono = Vec::<f32>::new();
+    let limit = (max_seconds.max(1) as usize) * 96_000;
+    let init_cap = ((sample_count as usize).saturating_mul(1024))
+        .min((max_seconds.max(1) as usize) * 48_000);
+    let mut mono = Vec::<f32>::with_capacity(init_cap);
     let mut out_rate: u32 = 44_100;
     let mut pcm = vec![0i16; 16_384];
-    let limit = (max_seconds.max(1) as usize) * 96_000;
     'outer: for id in 1..=sample_count {
         let sample = reader
             .read_sample(track_id, id)
@@ -628,17 +636,22 @@ pub fn audio(video_bytes: &[u8], max_seconds: u32) -> VResult<SoundAudio> {
         }
     }
 
+    drop(decoder);
+    drop(reader);
+    drop(pcm);
+
     dbg(&format!("audio decoded samples={} rate={out_rate}", mono.len()));
     if mono.is_empty() {
         return Err("audio tidak mengandung sample".to_string());
     }
     let pcm48 = resample_linear(&mono, out_rate, OPUS_RATE);
+    drop(mono);
     let seconds = ((pcm48.len() as u32) / OPUS_RATE).clamp(1, max_seconds.max(1));
 
     let mut encoder =
         OpusEncoder::new(OPUS_RATE, Channels::Mono, Application::Audio).map_err(|e| format!("gagal init Opus: {e}"))?;
     let _ = encoder.set_complexity(4);
-    let mut packets: Vec<Vec<u8>> = Vec::new();
+    let mut packets: Vec<Vec<u8>> = Vec::with_capacity(pcm48.len() / FRAME_SAMPLES + 1);
     for chunk in pcm48.chunks(FRAME_SAMPLES) {
         let mut frame = [0f32; FRAME_SAMPLES];
         frame[..chunk.len()].copy_from_slice(chunk);
@@ -647,6 +660,8 @@ pub fn audio(video_bytes: &[u8], max_seconds: u32) -> VResult<SoundAudio> {
             .map_err(|e| format!("encode Opus gagal: {e}"))?;
         packets.push(packet);
     }
+    drop(pcm48);
+    drop(encoder);
     if packets.is_empty() {
         return Err("tidak ada packet Opus".to_string());
     }

@@ -7,11 +7,9 @@ use whatsapp_rust::bot::MessageContext;
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::wacore::download::MediaType;
 
-use super::{BotContext, BoxFut, Command, CommandResult};
+use super::{BotContext, BoxFut, Command, CommandResult, FONT_DATA};
 
 pub struct Brat;
-
-const FONT_DATA: &[u8] = include_bytes!("../../assets/RobotoCondensed-Bold.ttf");
 
 // Brat aesthetic: white background, black text
 const BG_COLOR: Rgba<u8> = Rgba([255, 255, 255, 255]);
@@ -33,19 +31,18 @@ fn render_brat_image(text: &str) -> Result<Vec<u8>, Box<dyn std::error::Error + 
 
     let mut lines: Vec<String> = Vec::new();
     let mut current = String::new();
+    let wrap_scale = PxScale::from(48.0);
     for word in &words {
-        let candidate = if current.is_empty() {
-            word.to_string()
-        } else {
-            format!("{} {}", current, word)
-        };
-        let scale = PxScale::from(48.0);
-        let (w, _) = text_size(scale, &font, &candidate);
-        if w as i32 > max_width && !current.is_empty() {
-            lines.push(current.clone());
-            current = word.to_string();
-        } else {
-            current = candidate;
+        let prev_len = current.len();
+        if prev_len > 0 {
+            current.push(' ');
+        }
+        current.push_str(word);
+        let (w, _) = text_size(wrap_scale, &font, &current);
+        if w as i32 > max_width && prev_len > 0 {
+            current.truncate(prev_len);
+            lines.push(std::mem::take(&mut current));
+            current.push_str(word);
         }
         if lines.len() >= max_lines {
             break;

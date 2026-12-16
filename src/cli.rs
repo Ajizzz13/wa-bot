@@ -3,6 +3,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1386,6 +1387,221 @@ pub fn show_status(cfg: &StatusConfig) {
     }
 }
 
+#[cfg(unix)]
+static LOGS_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn handle_logs_stop_signal(_sig: libc::c_int) {
+    LOGS_STOP_REQUESTED.store(true, Ordering::Relaxed);
+}
+
+#[cfg(unix)]
+struct LogsSignalGuard {
+    prev_hup: Option<libc::sigaction>,
+    prev_int: Option<libc::sigaction>,
+    prev_term: Option<libc::sigaction>,
+}
+
+#[cfg(unix)]
+impl LogsSignalGuard {
+    fn install() -> Self {
+        LOGS_STOP_REQUESTED.store(false, Ordering::Relaxed);
+
+        unsafe fn install_one(sig: libc::c_int, respect_ign: bool) -> Option<libc::sigaction> {
+            let mut old: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(sig, std::ptr::null(), &mut old) != 0 {
+                return None;
+            }
+            if respect_ign && old.sa_sigaction == libc::SIG_IGN {
+                return None;
+            }
+            let mut new_act: libc::sigaction = std::mem::zeroed();
+            new_act.sa_sigaction = handle_logs_stop_signal as *const () as libc::sighandler_t;
+            libc::sigemptyset(&mut new_act.sa_mask);
+            new_act.sa_flags = 0;
+            if libc::sigaction(sig, &new_act, std::ptr::null_mut()) == 0 {
+                Some(old)
+            } else {
+                None
+            }
+        }
+
+        unsafe {
+            Self {
+                prev_hup: install_one(libc::SIGHUP, true),
+                prev_int: install_one(libc::SIGINT, false),
+                prev_term: install_one(libc::SIGTERM, false),
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for LogsSignalGuard {
+    fn drop(&mut self) {
+        unsafe {
+            if let Some(ref prev) = self.prev_hup {
+                libc::sigaction(libc::SIGHUP, prev, std::ptr::null_mut());
+            }
+            if let Some(ref prev) = self.prev_int {
+                libc::sigaction(libc::SIGINT, prev, std::ptr::null_mut());
+            }
+            if let Some(ref prev) = self.prev_term {
+                libc::sigaction(libc::SIGTERM, prev, std::ptr::null_mut());
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+struct LogsSignalGuard;
+
+#[cfg(not(unix))]
+impl LogsSignalGuard {
+    fn install() -> Self {
+        Self
+    }
+}
+
+fn logs_stop_requested() -> bool {
+    #[cfg(unix)]
+    {
+        LOGS_STOP_REQUESTED.load(Ordering::Relaxed)
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+#[cfg(unix)]
+pub fn is_sighup_ignored() -> bool {
+    unsafe {
+        let mut old: libc::sigaction = std::mem::zeroed();
+        if libc::sigaction(libc::SIGHUP, std::ptr::null(), &mut old) == 0 {
+            old.sa_sigaction == libc::SIG_IGN
+        } else {
+            false
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub fn is_sighup_ignored() -> bool {
+    false
+}
+
+#[cfg(unix)]
+pub fn ignore_sighup() {
+    unsafe {
+        libc::signal(libc::SIGHUP, libc::SIG_IGN);
+    }
+}
+
+#[cfg(not(unix))]
+pub fn ignore_sighup() {}
+
+pub struct TerminalWatcher {
+    #[cfg(unix)]
+    initial_ppid: libc::pid_t,
+    #[cfg(unix)]
+    stdin_is_tty: bool,
+    #[cfg(unix)]
+    stdout_is_tty: bool,
+    #[cfg(unix)]
+    stderr_is_tty: bool,
+    #[cfg(unix)]
+    ctty_fd: Option<libc::c_int>,
+}
+
+impl TerminalWatcher {
+    pub fn capture() -> Self {
+        #[cfg(unix)]
+        unsafe {
+            let stdin_is_tty = libc::isatty(libc::STDIN_FILENO) == 1;
+            let stdout_is_tty = libc::isatty(libc::STDOUT_FILENO) == 1;
+            let stderr_is_tty = libc::isatty(libc::STDERR_FILENO) == 1;
+            let ctty_fd = [
+                (stdin_is_tty, libc::STDIN_FILENO),
+                (stdout_is_tty, libc::STDOUT_FILENO),
+                (stderr_is_tty, libc::STDERR_FILENO),
+            ]
+            .into_iter()
+            .find_map(|(is_tty, fd)| (is_tty && libc::tcgetpgrp(fd) > 0).then_some(fd));
+
+            Self {
+                initial_ppid: libc::getppid(),
+                stdin_is_tty,
+                stdout_is_tty,
+                stderr_is_tty,
+                ctty_fd,
+            }
+        }
+        #[cfg(not(unix))]
+        Self {}
+    }
+
+    pub fn is_disconnected(&self, check_stderr: bool) -> bool {
+        #[cfg(unix)]
+        unsafe {
+            let mut fds = [
+                libc::pollfd {
+                    fd: if self.stdin_is_tty {
+                        libc::STDIN_FILENO
+                    } else {
+                        -1
+                    },
+                    events: 0,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: libc::STDOUT_FILENO,
+                    events: 0,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: if check_stderr {
+                        libc::STDERR_FILENO
+                    } else {
+                        -1
+                    },
+                    events: 0,
+                    revents: 0,
+                },
+            ];
+
+            let rc = libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 0);
+            if rc > 0 {
+                let bad = libc::POLLERR | libc::POLLHUP | libc::POLLNVAL;
+                for pfd in &fds {
+                    if pfd.fd >= 0 && (pfd.revents & bad) != 0 {
+                        return true;
+                    }
+                }
+            }
+
+            if let Some(fd) = self.ctty_fd {
+                if libc::tcgetpgrp(fd) <= 0 {
+                    return true;
+                }
+            }
+
+            let any_tty = self.stdin_is_tty
+                || self.stdout_is_tty
+                || (check_stderr && self.stderr_is_tty);
+            if any_tty && libc::getppid() != self.initial_ppid {
+                return true;
+            }
+            false
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = check_stderr;
+            false
+        }
+    }
+}
+
 pub fn show_logs(cfg: &LogsConfig) -> Result<(), String> {
     let state = load_state(&cfg.pid_file);
     let log_path = cfg
@@ -1398,9 +1614,23 @@ pub fn show_logs(cfg: &LogsConfig) -> Result<(), String> {
         return Err(format!("File log belum ada: {}", log_path.display()));
     }
 
+    let _sig_guard = LogsSignalGuard::install();
+    let watcher = TerminalWatcher::capture();
+
     let tail = read_tail_lines(&log_path, cfg.lines);
-    for line in &tail {
-        println!("{line}");
+    {
+        let mut stdout = std::io::stdout().lock();
+        for line in &tail {
+            if logs_stop_requested() || watcher.is_disconnected(false) {
+                return Ok(());
+            }
+            if writeln!(stdout, "{line}").is_err() {
+                return Ok(());
+            }
+        }
+        if stdout.flush().is_err() {
+            return Ok(());
+        }
     }
 
     if !cfg.follow {
@@ -1413,8 +1643,16 @@ pub fn show_logs(cfg: &LogsConfig) -> Result<(), String> {
         .seek(SeekFrom::End(0))
         .map_err(|e| format!("Gagal membaca posisi akhir log: {e}"))?;
 
+    let mut chunk = [0u8; 8192];
     loop {
+        if logs_stop_requested() || watcher.is_disconnected(false) {
+            return Ok(());
+        }
         std::thread::sleep(Duration::from_millis(250));
+        if logs_stop_requested() || watcher.is_disconnected(false) {
+            return Ok(());
+        }
+
         let len = match fs::metadata(&log_path) {
             Ok(m) => m.len(),
             Err(_) => continue,
@@ -1429,12 +1667,25 @@ pub fn show_logs(cfg: &LogsConfig) -> Result<(), String> {
 
         if len > pos {
             let _ = file.seek(SeekFrom::Start(pos));
-            let mut buf = Vec::new();
-            if file.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
-                pos += buf.len() as u64;
-                let text = String::from_utf8_lossy(&buf);
-                print!("{text}");
-                let _ = std::io::stdout().flush();
+            let mut stdout = std::io::stdout().lock();
+            loop {
+                if logs_stop_requested() || watcher.is_disconnected(false) {
+                    return Ok(());
+                }
+                match file.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        pos += n as u64;
+                        if stdout.write_all(&chunk[..n]).is_err() {
+                            return Ok(());
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            if stdout.flush().is_err() {
+                return Ok(());
             }
         }
     }

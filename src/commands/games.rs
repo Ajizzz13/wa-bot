@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, RwLock};
+use std::sync::RwLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
@@ -61,140 +61,212 @@ struct ImageQuizItem {
     extra: Option<String>,
 }
 
-static FAMILY100_DATA: LazyLock<Vec<FamilyItem>> = LazyLock::new(|| {
-    let Ok(val) = serde_json::from_str::<Value>(include_str!("../../assets/games/family100.json")) else {
-        return Vec::new();
-    };
-    val.as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| {
-                    let q = v.get("soal")?.as_str()?.trim().to_string();
-                    let ans = v
-                        .get("jawaban")?
-                        .as_array()?
-                        .iter()
-                        .filter_map(|a| a.as_str().map(|s| s.trim().to_string()))
-                        .filter(|s| !s.is_empty())
-                        .collect::<Vec<_>>();
-                    if q.is_empty() || ans.is_empty() {
-                        None
-                    } else {
-                        Some(FamilyItem { question: q, answers: ans })
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-});
+const FAMILY100_RAW: &str = include_str!("../../assets/games/family100.json");
+const CAKLONTONG_RAW: &str = include_str!("../../assets/games/caklontong.json");
+const ASAHOTAK_RAW: &str = include_str!("../../assets/games/asahotak.json");
+const SUSUNKATA_RAW: &str = include_str!("../../assets/games/susunkata.json");
+const SIAPAKAHAKU_RAW: &str = include_str!("../../assets/games/siapakahaku.json");
+const TEBAKKATA_RAW: &str = include_str!("../../assets/games/tebakkata.json");
+const TEBAKTEBAKAN_RAW: &str = include_str!("../../assets/games/tebaktebakan.json");
+const LENGKAPI_RAW: &str = include_str!("../../assets/games/lengkapikalimat.json");
+const KIMIA_RAW: &str = include_str!("../../assets/games/tebakkimia.json");
+const TEBAKGAMBAR_RAW: &str = include_str!("../../assets/games/tebakgambar.json");
+const TEBAKBENDERA_RAW: &str = include_str!("../../assets/games/tebakbendera.json");
 
-fn load_qa_list(raw: &str, q_key: &str, a_key: &str, extra_key: Option<&str>) -> Vec<QuizItem> {
-    let Ok(val) = serde_json::from_str::<Value>(raw) else {
-        return Vec::new();
-    };
-    val.as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| {
-                    let q = v.get(q_key)?.as_str()?.trim().to_string();
-                    let a = v.get(a_key)?.as_str()?.trim().to_string();
-                    let extra = extra_key
-                        .and_then(|k| v.get(k))
-                        .and_then(|x| x.as_str())
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty());
-                    if q.is_empty() || a.is_empty() {
-                        None
-                    } else {
-                        Some(QuizItem { question: q, answer: a, extra })
+/// Memilih satu objek JSON top-level secara acak seragam (reservoir sampling 1-pass)
+/// langsung dari `&'static str` di `.rodata` tanpa membangun Vec/Value DOM di heap.
+fn sample_json_object(raw: &'static str) -> Option<&'static str> {
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    while i < len && bytes[i] != b'[' {
+        i += 1;
+    }
+    if i >= len {
+        return None;
+    }
+    i += 1;
+
+    let mut chosen: Option<&'static str> = None;
+    let mut count = 0usize;
+    let mut depth = 0usize;
+    let mut obj_start: Option<usize> = None;
+    let mut in_str = false;
+    let mut escaped = false;
+
+    while i < len {
+        let b = bytes[i];
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+        } else {
+            match b {
+                b'"' => in_str = true,
+                b'{' => {
+                    if depth == 0 {
+                        obj_start = Some(i);
                     }
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+                    depth += 1;
+                }
+                b'}' => {
+                    if depth > 0 {
+                        depth -= 1;
+                        if depth == 0 {
+                            if let Some(start) = obj_start.take() {
+                                count += 1;
+                                if count == 1 || next_rand(count) == 0 {
+                                    chosen = Some(&raw[start..=i]);
+                                }
+                            }
+                        }
+                    }
+                }
+                b']' if depth == 0 => break,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+
+    chosen
 }
 
-static CAKLONTONG_DATA: LazyLock<Vec<QuizItem>> = LazyLock::new(|| {
-    load_qa_list(include_str!("../../assets/games/caklontong.json"), "soal", "jawaban", Some("deskripsi"))
-});
-static ASAHOTAK_DATA: LazyLock<Vec<QuizItem>> = LazyLock::new(|| {
-    load_qa_list(include_str!("../../assets/games/asahotak.json"), "soal", "jawaban", None)
-});
-static SUSUNKATA_DATA: LazyLock<Vec<QuizItem>> = LazyLock::new(|| {
-    load_qa_list(include_str!("../../assets/games/susunkata.json"), "soal", "jawaban", Some("tipe"))
-});
-static SIAPAKAHAKU_DATA: LazyLock<Vec<QuizItem>> = LazyLock::new(|| {
-    load_qa_list(include_str!("../../assets/games/siapakahaku.json"), "soal", "jawaban", None)
-});
-static TEBAKKATA_DATA: LazyLock<Vec<QuizItem>> = LazyLock::new(|| {
-    load_qa_list(include_str!("../../assets/games/tebakkata.json"), "soal", "jawaban", None)
-});
-static TEBAKTEBAKAN_DATA: LazyLock<Vec<QuizItem>> = LazyLock::new(|| {
-    load_qa_list(include_str!("../../assets/games/tebaktebakan.json"), "soal", "jawaban", None)
-});
-static LENGKAPI_DATA: LazyLock<Vec<QuizItem>> = LazyLock::new(|| {
-    load_qa_list(include_str!("../../assets/games/lengkapikalimat.json"), "soal", "jawaban", None)
-});
-static KIMIA_DATA: LazyLock<Vec<QuizItem>> = LazyLock::new(|| {
-    load_qa_list(include_str!("../../assets/games/tebakkimia.json"), "lambang", "unsur", None)
-        .into_iter()
-        .map(|mut q| {
-            q.question = format!("Apa nama unsur kimia dengan lambang *{}*?", q.question);
-            q
-        })
-        .collect()
-});
+fn parse_qa_item(obj_str: &str, q_key: &str, a_key: &str, extra_key: Option<&str>) -> Option<QuizItem> {
+    let v: Value = serde_json::from_str(obj_str).ok()?;
+    let q = v.get(q_key)?.as_str()?.trim().to_string();
+    let a = v.get(a_key)?.as_str()?.trim().to_string();
+    let extra = extra_key
+        .and_then(|k| v.get(k))
+        .and_then(|x| x.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if q.is_empty() || a.is_empty() {
+        None
+    } else {
+        Some(QuizItem { question: q, answer: a, extra })
+    }
+}
 
-static TEBAKGAMBAR_DATA: LazyLock<Vec<ImageQuizItem>> = LazyLock::new(|| {
-    let Ok(val) = serde_json::from_str::<Value>(include_str!("../../assets/games/tebakgambar.json")) else {
-        return Vec::new();
-    };
-    val.as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| {
-                    let img_url = v.get("img")?.as_str()?.trim().to_string();
-                    let answer = v.get("jawaban")?.as_str()?.trim().to_string();
-                    let extra = v
-                        .get("deskripsi")
-                        .and_then(|x| x.as_str())
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty());
-                    if img_url.is_empty() || answer.is_empty() {
-                        None
-                    } else {
-                        Some(ImageQuizItem { img_url, answer, extra })
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-});
+fn pick_qa_item(raw: &'static str, q_key: &str, a_key: &str, extra_key: Option<&str>) -> Option<QuizItem> {
+    for _ in 0..4 {
+        if let Some(obj) = sample_json_object(raw) {
+            if let Some(item) = parse_qa_item(obj, q_key, a_key, extra_key) {
+                return Some(item);
+            }
+        }
+    }
+    None
+}
 
-static TEBAKBENDERA_DATA: LazyLock<Vec<ImageQuizItem>> = LazyLock::new(|| {
-    let Ok(val) = serde_json::from_str::<Value>(include_str!("../../assets/games/tebakbendera.json")) else {
-        return Vec::new();
-    };
-    val.as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| {
-                    let code = v.get("flag")?.as_str()?.trim().to_lowercase();
-                    let answer = v.get("name")?.as_str()?.trim().to_string();
-                    if code.is_empty() || answer.is_empty() {
-                        None
-                    } else {
-                        Some(ImageQuizItem {
-                            img_url: format!("https://flagcdn.com/w320/{code}.png"),
-                            answer,
-                            extra: None,
-                        })
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-});
+fn pick_family100() -> Option<FamilyItem> {
+    for _ in 0..4 {
+        let Some(obj) = sample_json_object(FAMILY100_RAW) else {
+            return None;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(obj) else {
+            continue;
+        };
+        let Some(q) = v.get("soal").and_then(|x| x.as_str()).map(|s| s.trim().to_string()) else {
+            continue;
+        };
+        let Some(arr) = v.get("jawaban").and_then(|x| x.as_array()) else {
+            continue;
+        };
+        let ans: Vec<String> = arr
+            .iter()
+            .filter_map(|a| a.as_str().map(|s| s.trim().to_string()))
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !q.is_empty() && !ans.is_empty() {
+            return Some(FamilyItem { question: q, answers: ans });
+        }
+    }
+    None
+}
+
+fn pick_caklontong() -> Option<QuizItem> {
+    pick_qa_item(CAKLONTONG_RAW, "soal", "jawaban", Some("deskripsi"))
+}
+fn pick_asahotak() -> Option<QuizItem> {
+    pick_qa_item(ASAHOTAK_RAW, "soal", "jawaban", None)
+}
+fn pick_susunkata() -> Option<QuizItem> {
+    pick_qa_item(SUSUNKATA_RAW, "soal", "jawaban", Some("tipe"))
+}
+fn pick_siapakahaku() -> Option<QuizItem> {
+    pick_qa_item(SIAPAKAHAKU_RAW, "soal", "jawaban", None)
+}
+fn pick_tebakkata() -> Option<QuizItem> {
+    pick_qa_item(TEBAKKATA_RAW, "soal", "jawaban", None)
+}
+fn pick_tebaktebakan() -> Option<QuizItem> {
+    pick_qa_item(TEBAKTEBAKAN_RAW, "soal", "jawaban", None)
+}
+fn pick_lengkapi() -> Option<QuizItem> {
+    pick_qa_item(LENGKAPI_RAW, "soal", "jawaban", None)
+}
+fn pick_kimia() -> Option<QuizItem> {
+    let mut item = pick_qa_item(KIMIA_RAW, "lambang", "unsur", None)?;
+    item.question = format!("Apa nama unsur kimia dengan lambang *{}*?", item.question);
+    Some(item)
+}
+
+fn pick_tebakgambar() -> Option<ImageQuizItem> {
+    for _ in 0..4 {
+        let Some(obj) = sample_json_object(TEBAKGAMBAR_RAW) else {
+            return None;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(obj) else {
+            continue;
+        };
+        let Some(img_url) = v.get("img").and_then(|x| x.as_str()).map(|s| s.trim().to_string()) else {
+            continue;
+        };
+        let Some(answer) = v.get("jawaban").and_then(|x| x.as_str()).map(|s| s.trim().to_string()) else {
+            continue;
+        };
+        let extra = v
+            .get("deskripsi")
+            .and_then(|x| x.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if !img_url.is_empty() && !answer.is_empty() {
+            return Some(ImageQuizItem { img_url, answer, extra });
+        }
+    }
+    None
+}
+
+fn pick_tebakbendera() -> Option<ImageQuizItem> {
+    for _ in 0..4 {
+        let Some(obj) = sample_json_object(TEBAKBENDERA_RAW) else {
+            return None;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(obj) else {
+            continue;
+        };
+        let Some(code) = v.get("flag").and_then(|x| x.as_str()).map(|s| s.trim().to_lowercase()) else {
+            continue;
+        };
+        let Some(answer) = v.get("name").and_then(|x| x.as_str()).map(|s| s.trim().to_string()) else {
+            continue;
+        };
+        if !code.is_empty() && !answer.is_empty() {
+            return Some(ImageQuizItem {
+                img_url: format!("https://flagcdn.com/w320/{code}.png"),
+                answer,
+                extra: None,
+            });
+        }
+    }
+    None
+}
 
 // ─── Skor & Leaderboard ───────────────────────────────────────────────────────
 
@@ -225,20 +297,35 @@ fn load_scores() -> HashMap<String, PlayerStats> {
 }
 
 fn save_scores(scores: &HashMap<String, PlayerStats>) {
-    let mut obj = serde_json::Map::new();
-    for (k, st) in scores {
-        obj.insert(
-            k.clone(),
-            serde_json::json!({
-                "name": st.name,
-                "points": st.points,
-                "wins": st.wins,
-            }),
+    use std::io::{BufWriter, Write};
+
+    let Ok(file) = std::fs::File::create(scores_path()) else {
+        return;
+    };
+    let mut w = BufWriter::new(file);
+    let _ = w.write_all(b"{\n");
+    let total = scores.len();
+    for (idx, (k, st)) in scores.iter().enumerate() {
+        let _ = w.write_all(b"  ");
+        if serde_json::to_writer(&mut w, k).is_err() {
+            return;
+        }
+        let _ = w.write_all(b": {\n    \"name\": ");
+        if serde_json::to_writer(&mut w, &st.name).is_err() {
+            return;
+        }
+        let _ = write!(
+            w,
+            ",\n    \"points\": {},\n    \"wins\": {}\n  }}",
+            st.points, st.wins
         );
+        if idx + 1 < total {
+            let _ = w.write_all(b",");
+        }
+        let _ = w.write_all(b"\n");
     }
-    if let Ok(text) = serde_json::to_string_pretty(&Value::Object(obj)) {
-        let _ = std::fs::write(scores_path(), text);
-    }
+    let _ = w.write_all(b"}\n");
+    let _ = w.flush();
 }
 
 // ─── Game Session State ───────────────────────────────────────────────────────
@@ -752,6 +839,7 @@ fn normalize_image_bytes(bytes: Vec<u8>) -> (Vec<u8>, &'static str) {
     }
     if let Ok(img) = image::load_from_memory(&bytes) {
         let rgb = img.to_rgb8();
+        drop(img);
         let mut out = Vec::new();
         if rgb
             .write_to(&mut Cursor::new(&mut out), image::ImageFormat::Jpeg)
@@ -768,7 +856,7 @@ async fn start_text_quiz(
     ctx: &MessageContext,
     bot: &BotContext,
     title: &'static str,
-    item: &QuizItem,
+    item: QuizItem,
     extra_label: Option<&str>,
     reward: i64,
 ) -> CommandResult {
@@ -795,8 +883,8 @@ async fn start_text_quiz(
         chat,
         ActiveGame::Quiz(SingleQuizSession {
             title,
-            answer: item.answer.clone(),
-            extra: item.extra.clone(),
+            answer: item.answer,
+            extra: item.extra,
             reward,
             expires_at: Instant::now() + Duration::from_secs(120),
         }),
@@ -812,7 +900,7 @@ async fn start_image_quiz(
     ctx: &MessageContext,
     bot: &BotContext,
     title: &'static str,
-    item: &ImageQuizItem,
+    item: ImageQuizItem,
     reward: i64,
 ) -> CommandResult {
     let chat = ctx.info.source.chat.to_string();
@@ -826,7 +914,7 @@ async fn start_image_quiz(
 
     let _ = ctx.react("⏳").await;
     let agent = bot.http.clone();
-    let url = item.img_url.clone();
+    let url = item.img_url;
     let img_res = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, &'static str), String> {
         let mut resp = agent
             .get(&url)
@@ -1647,16 +1735,15 @@ impl Command for Family100 {
                 ctx.reply_quoting("Masih ada game aktif di chat ini. Ketik `/nyerah` untuk akhiri.").await?;
                 return Ok(());
             }
-            let data = &*FAMILY100_DATA;
-            if data.is_empty() {
+            let Some(item) = pick_family100() else {
                 ctx.reply_quoting("Dataset Family 100 tidak tersedia.").await?;
                 return Ok(());
-            }
-            let item = &data[next_rand(data.len())];
+            };
+            let found_len = item.answers.len();
             let fam = FamilySession {
-                question: item.question.clone(),
-                answers: item.answers.clone(),
-                found: vec![None; item.answers.len()],
+                question: item.question,
+                answers: item.answers,
+                found: vec![None; found_len],
                 expires_at: Instant::now() + Duration::from_secs(180),
             };
             let board = format_family_board(&fam);
@@ -1668,7 +1755,7 @@ impl Command for Family100 {
 }
 
 macro_rules! simple_quiz_cmd {
-    ($struct_name:ident, $cmd_name:expr, $aliases:expr, $desc:expr, $title:expr, $data:ident, $extra_lbl:expr, $reward:expr) => {
+    ($struct_name:ident, $cmd_name:expr, $aliases:expr, $desc:expr, $title:expr, $picker:ident, $extra_lbl:expr, $reward:expr) => {
         pub struct $struct_name;
         impl Command for $struct_name {
             fn name(&self) -> &'static str { $cmd_name }
@@ -1676,12 +1763,10 @@ macro_rules! simple_quiz_cmd {
             fn description(&self) -> &'static str { $desc }
             fn execute<'a>(&'a self, ctx: &'a MessageContext, _args: &'a str, bot: &'a BotContext) -> BoxFut<'a, CommandResult> {
                 Box::pin(async move {
-                    let list = &*$data;
-                    if list.is_empty() {
+                    let Some(item) = $picker() else {
                         ctx.reply_quoting("Dataset soal tidak tersedia.").await?;
                         return Ok(());
-                    }
-                    let item = &list[next_rand(list.len())];
+                    };
                     start_text_quiz(ctx, bot, $title, item, $extra_lbl, $reward).await
                 })
             }
@@ -1689,14 +1774,14 @@ macro_rules! simple_quiz_cmd {
     };
 }
 
-simple_quiz_cmd!(CakLontong, "caklontong", &["cak"], "Teka-teki Cak Lontong", "CAK LONTONG", CAKLONTONG_DATA, None, 100);
-simple_quiz_cmd!(AsahOtak, "asahotak", &["ao"], "Kuis asah otak", "ASAH OTAK", ASAHOTAK_DATA, None, 100);
-simple_quiz_cmd!(SusunKata, "susunkata", &["sk"], "Tebak kata acak", "SUSUN KATA", SUSUNKATA_DATA, Some("Kategori"), 100);
-simple_quiz_cmd!(SiapakahAku, "siapakahaku", &["sa"], "Tebak tokoh atau benda", "SIAPAKAH AKU", SIAPAKAHAKU_DATA, None, 100);
-simple_quiz_cmd!(TebakKata, "tebakkata", &["tk"], "Tebak kata dari petunjuk", "TEBAK KATA", TEBAKKATA_DATA, None, 100);
-simple_quiz_cmd!(TebakTebakan, "tebaktebakan", &["ttb"], "Tebak-tebakan santai", "TEBAK-TEBAKAN", TEBAKTEBAKAN_DATA, None, 80);
-simple_quiz_cmd!(LengkapiKalimat, "lengkapikalimat", &["lk"], "Lengkapi kalimat rumpang", "LENGKAPI KALIMAT", LENGKAPI_DATA, None, 80);
-simple_quiz_cmd!(TebakKimia, "tebakkimia", &["kimia"], "Tebak unsur kimia", "TEBAK KIMIA", KIMIA_DATA, None, 100);
+simple_quiz_cmd!(CakLontong, "caklontong", &["cak"], "Teka-teki Cak Lontong", "CAK LONTONG", pick_caklontong, None, 100);
+simple_quiz_cmd!(AsahOtak, "asahotak", &["ao"], "Kuis asah otak", "ASAH OTAK", pick_asahotak, None, 100);
+simple_quiz_cmd!(SusunKata, "susunkata", &["sk"], "Tebak kata acak", "SUSUN KATA", pick_susunkata, Some("Kategori"), 100);
+simple_quiz_cmd!(SiapakahAku, "siapakahaku", &["sa"], "Tebak tokoh atau benda", "SIAPAKAH AKU", pick_siapakahaku, None, 100);
+simple_quiz_cmd!(TebakKata, "tebakkata", &["tk"], "Tebak kata dari petunjuk", "TEBAK KATA", pick_tebakkata, None, 100);
+simple_quiz_cmd!(TebakTebakan, "tebaktebakan", &["ttb"], "Tebak-tebakan santai", "TEBAK-TEBAKAN", pick_tebaktebakan, None, 80);
+simple_quiz_cmd!(LengkapiKalimat, "lengkapikalimat", &["lk"], "Lengkapi kalimat rumpang", "LENGKAPI KALIMAT", pick_lengkapi, None, 80);
+simple_quiz_cmd!(TebakKimia, "tebakkimia", &["kimia"], "Tebak unsur kimia", "TEBAK KIMIA", pick_kimia, None, 100);
 
 pub struct TebakGambar;
 impl Command for TebakGambar {
@@ -1705,12 +1790,10 @@ impl Command for TebakGambar {
     fn description(&self) -> &'static str { "Kuis tebak gambar" }
     fn execute<'a>(&'a self, ctx: &'a MessageContext, _args: &'a str, bot: &'a BotContext) -> BoxFut<'a, CommandResult> {
         Box::pin(async move {
-            let list = &*TEBAKGAMBAR_DATA;
-            if list.is_empty() {
+            let Some(item) = pick_tebakgambar() else {
                 ctx.reply_quoting("Dataset Tebak Gambar tidak tersedia.").await?;
                 return Ok(());
-            }
-            let item = &list[next_rand(list.len())];
+            };
             start_image_quiz(ctx, bot, "TEBAK GAMBAR", item, 120).await
         })
     }
@@ -1723,12 +1806,10 @@ impl Command for TebakBendera {
     fn description(&self) -> &'static str { "Tebak bendera negara" }
     fn execute<'a>(&'a self, ctx: &'a MessageContext, _args: &'a str, bot: &'a BotContext) -> BoxFut<'a, CommandResult> {
         Box::pin(async move {
-            let list = &*TEBAKBENDERA_DATA;
-            if list.is_empty() {
+            let Some(item) = pick_tebakbendera() else {
                 ctx.reply_quoting("Dataset Tebak Bendera tidak tersedia.").await?;
                 return Ok(());
-            }
-            let item = &list[next_rand(list.len())];
+            };
             start_image_quiz(ctx, bot, "TEBAK BENDERA", item, 100).await
         })
     }
@@ -1810,15 +1891,13 @@ impl Command for Hangman {
                 ctx.reply_quoting("Masih ada game aktif di chat ini. Ketik `/nyerah` untuk akhiri.").await?;
                 return Ok(());
             }
-            let list = &*SUSUNKATA_DATA;
-            if list.is_empty() {
+            let Some(pick) = pick_susunkata() else {
                 ctx.reply_quoting("Dataset kata tidak tersedia.").await?;
                 return Ok(());
-            }
-            let pick = &list[next_rand(list.len())];
+            };
             let sess = HangmanSession {
-                word: pick.answer.clone(),
-                hint_label: pick.extra.clone(),
+                word: pick.answer,
+                hint_label: pick.extra,
                 guessed: HashSet::new(),
                 lives: 6,
                 expires_at: Instant::now() + Duration::from_secs(180),
@@ -2468,17 +2547,17 @@ mod tests {
 
     #[test]
     fn loads_all_embedded_datasets() {
-        assert!(!FAMILY100_DATA.is_empty());
-        assert!(!CAKLONTONG_DATA.is_empty());
-        assert!(!ASAHOTAK_DATA.is_empty());
-        assert!(!SUSUNKATA_DATA.is_empty());
-        assert!(!SIAPAKAHAKU_DATA.is_empty());
-        assert!(!TEBAKKATA_DATA.is_empty());
-        assert!(!TEBAKTEBAKAN_DATA.is_empty());
-        assert!(!LENGKAPI_DATA.is_empty());
-        assert!(!KIMIA_DATA.is_empty());
-        assert!(!TEBAKGAMBAR_DATA.is_empty());
-        assert!(!TEBAKBENDERA_DATA.is_empty());
+        assert!(pick_family100().is_some());
+        assert!(pick_caklontong().is_some());
+        assert!(pick_asahotak().is_some());
+        assert!(pick_susunkata().is_some());
+        assert!(pick_siapakahaku().is_some());
+        assert!(pick_tebakkata().is_some());
+        assert!(pick_tebaktebakan().is_some());
+        assert!(pick_lengkapi().is_some());
+        assert!(pick_kimia().is_some());
+        assert!(pick_tebakgambar().is_some());
+        assert!(pick_tebakbendera().is_some());
     }
 
     #[test]

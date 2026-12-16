@@ -1,4 +1,5 @@
 use std::io::Cursor;
+use std::sync::LazyLock;
 
 use regex::Regex;
 use serde_json::Value;
@@ -91,9 +92,12 @@ fn parse_universal_item(item: &Value) -> Option<ExtractedTikTok> {
     })
 }
 
-fn try_extract_native(url: &str) -> Option<(ExtractedTikTok, ureq::Agent)> {
-    let agent: ureq::Agent = ureq::config::Config::builder().build().into();
+static UNIVERSAL_DATA_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>(.*?)</script>"#)
+        .expect("valid regex")
+});
 
+fn try_extract_native(agent: &ureq::Agent, url: &str) -> Option<ExtractedTikTok> {
     let mut resp = agent
         .get(url)
         .header("User-Agent", USER_AGENT)
@@ -111,19 +115,17 @@ fn try_extract_native(url: &str) -> Option<(ExtractedTikTok, ureq::Agent)> {
         .limit(2 * 1024 * 1024)
         .read_to_string()
         .ok()?;
-    let re = Regex::new(r#"<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>(.*?)</script>"#).ok()?;
-    let captures = re.captures(&html)?;
-    let json_str = captures.get(1)?.as_str();
-
+    let json_str = UNIVERSAL_DATA_RE.captures(&html)?.get(1)?.as_str();
     let v: Value = serde_json::from_str(json_str).ok()?;
+    drop(html);
+
     let item = v
         .get("__DEFAULT_SCOPE__")?
         .get("webapp.video-detail")?
         .get("itemInfo")?
         .get("itemStruct")?;
 
-    let extracted = parse_universal_item(item)?;
-    Some((extracted, agent))
+    parse_universal_item(item)
 }
 
 fn parse_tikwm_response(v: &Value) -> Option<ExtractedTikTok> {
@@ -177,9 +179,7 @@ fn parse_tikwm_response(v: &Value) -> Option<ExtractedTikTok> {
     })
 }
 
-fn try_extract_tikwm(url: &str) -> Option<(ExtractedTikTok, ureq::Agent)> {
-    let agent: ureq::Agent = ureq::config::Config::builder().build().into();
-
+fn try_extract_tikwm(agent: &ureq::Agent, url: &str) -> Option<ExtractedTikTok> {
     let api_url = format!("https://www.tikwm.com/api/?url={url}");
     let mut resp = agent
         .get(&api_url)
@@ -194,8 +194,7 @@ fn try_extract_tikwm(url: &str) -> Option<(ExtractedTikTok, ureq::Agent)> {
         .read_to_string()
         .ok()?;
     let v: Value = serde_json::from_str(&json_str).ok()?;
-    let extracted = parse_tikwm_response(&v)?;
-    Some((extracted, agent))
+    parse_tikwm_response(&v)
 }
 
 fn normalize_image_for_whatsapp(bytes: Vec<u8>) -> (Vec<u8>, &'static str) {
@@ -208,6 +207,7 @@ fn normalize_image_for_whatsapp(bytes: Vec<u8>) -> (Vec<u8>, &'static str) {
 
     if let Ok(img) = image::load_from_memory(&bytes) {
         let rgb = img.to_rgb8();
+        drop(img);
         let mut out = Vec::new();
         if rgb
             .write_to(&mut Cursor::new(&mut out), image::ImageFormat::Jpeg)
@@ -322,13 +322,13 @@ fn build_photo_carousel(
 pub const TIKTOK_USER_AGENT: &str = USER_AGENT;
 
 /// Resolve URL stream video TikTok saja (menolak foto slide).
-pub fn resolve_tiktok_video_url(url: &str) -> Result<(String, ureq::Agent), String> {
-    let (extracted, agent) = try_extract_native(url)
-        .or_else(|| try_extract_tikwm(url))
+pub fn resolve_tiktok_video_url(agent: &ureq::Agent, url: &str) -> Result<String, String> {
+    let extracted = try_extract_native(agent, url)
+        .or_else(|| try_extract_tikwm(agent, url))
         .ok_or_else(|| "Gagal mengekstrak media TikTok. Pastikan post bersifat publik.".to_string())?;
 
     match extracted.media {
-        TikTokMedia::Video(stream_url) => Ok((stream_url, agent)),
+        TikTokMedia::Video(stream_url) => Ok(stream_url),
         TikTokMedia::Photos(_) => {
             Err("Link TikTok ini berupa foto/slide. SW Grup hanya mendukung format video.".to_string())
         }
@@ -371,15 +371,17 @@ impl Command for TikTok {
             let _media_heap = super::MediaHeapGuard;
 
             {
+                let extract_agent = bot.http.clone();
                 let url_owned = url.to_string();
                 let extracted_res = tokio::task::spawn_blocking(move || {
-                    try_extract_native(&url_owned).or_else(|| try_extract_tikwm(&url_owned))
+                    try_extract_native(&extract_agent, &url_owned)
+                        .or_else(|| try_extract_tikwm(&extract_agent, &url_owned))
                 })
                 .await
                 .ok()
                 .flatten();
 
-                let (extracted, agent) = match extracted_res {
+                let extracted = match extracted_res {
                     Some(res) => res,
                     None => {
                         ctx.reply_quoting("Gagal mengekstrak media TikTok. Pastikan post bersifat publik.").await?;
@@ -388,6 +390,7 @@ impl Command for TikTok {
                 };
                 crate::media_memory_checkpoint("tt extracted");
 
+                let agent = bot.http.clone();
                 match &extracted.media {
                     TikTokMedia::Video(stream_url) => {
                         let upload = match super::stream_download_and_upload(
