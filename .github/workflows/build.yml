@@ -160,11 +160,13 @@ jobs:
           printf '{"sha":"%s","short_sha":"%s","sha256":"%s","built_at":"%s"}\n' \
             "$GITHUB_SHA" "$SHORT_SHA" "$SHA256" "$BUILT_AT" > release.json
 
-          if gh release view latest >/dev/null 2>&1; then
-            gh release upload latest wa-bot-linux-x86_64-musl release.json --clobber
-            gh release edit latest --title "Latest Build ($SHORT_SHA)" --notes "Commit: $GITHUB_SHA ($BUILT_AT)"
+          if gh release view latest -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload latest wa-bot-linux-x86_64-musl release.json --clobber -R "$GITHUB_REPOSITORY"
+            gh release edit latest -R "$GITHUB_REPOSITORY" --title "Latest Build ($SHORT_SHA)" --notes "Commit: $GITHUB_SHA ($BUILT_AT)"
           else
             gh release create latest wa-bot-linux-x86_64-musl release.json \
+              -R "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
               --title "Latest Build ($SHORT_SHA)" \
               --notes "Commit: $GITHUB_SHA ($BUILT_AT)"
           fi
