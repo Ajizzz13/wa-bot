@@ -21,6 +21,7 @@ pub struct RunConfig {
     pub memory_monitor: bool,
     pub daemon: bool,
     pub daemon_child: bool,
+    pub no_autostart: bool,
     pub workdir: PathBuf,
 }
 
@@ -39,6 +40,7 @@ pub struct RestartConfig {
     pub memory_override: Option<bool>,
     pub foreground: bool,
     pub force: bool,
+    pub no_autostart: bool,
     pub timeout_secs: u64,
 }
 
@@ -71,6 +73,34 @@ pub struct LogoutConfig {
     pub timeout_secs: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutostartAction {
+    Enable,
+    Disable,
+    Status,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutostartMethod {
+    Auto,
+    Systemd,
+    UserSystemd,
+    Cron,
+    TermuxBoot,
+}
+
+pub struct AutostartConfig {
+    pub action: AutostartAction,
+    pub method: AutostartMethod,
+    pub service_name: String,
+    pub phone_override: Option<Option<String>>,
+    pub data_dir: Option<PathBuf>,
+    pub db_path: Option<PathBuf>,
+    pub pid_file: Option<PathBuf>,
+    pub log_file: Option<PathBuf>,
+    pub memory_override: Option<bool>,
+}
+
 pub enum CliAction {
     Run(RunConfig),
     Stop(StopConfig),
@@ -79,6 +109,7 @@ pub enum CliAction {
     Logs(LogsConfig),
     Update(UpdateConfig),
     Logout(LogoutConfig),
+    Autostart(AutostartConfig),
     Help(Option<String>),
     Version,
 }
@@ -322,6 +353,12 @@ where
             }
             parse_logout_flags(&args[1..])
         }
+        "autostart" | "boot" | "service" => {
+            if args.iter().skip(1).any(|a| a == "-h" || a == "--help") {
+                return Ok(CliAction::Help(Some("autostart".to_string())));
+            }
+            parse_autostart_flags(&args[1..])
+        }
         _ if first.starts_with('-') => {
             // Kompatibilitas mundur: `wa-bot --phone 628xxx -m` berjalan sebagai `run`
             parse_run_flags(&args, false)
@@ -342,6 +379,7 @@ fn parse_run_flags(slice: &[String], default_daemon: bool) -> Result<CliAction, 
     let mut memory_monitor = false;
     let mut daemon = default_daemon;
     let mut daemon_child = false;
+    let mut no_autostart = false;
 
     let mut iter = slice.to_vec().into_iter().peekable();
     while let Some(raw) = iter.next() {
@@ -381,9 +419,13 @@ fn parse_run_flags(slice: &[String], default_daemon: bool) -> Result<CliAction, 
             "-f" | "--foreground" => {
                 daemon = false;
             }
+            "--no-autostart" => {
+                no_autostart = true;
+            }
             "--daemon-child" => {
                 daemon = false;
                 daemon_child = true;
+                no_autostart = true;
             }
             other => {
                 return Err(format!("Opsi tidak dikenal untuk run/start: '{other}'"));
@@ -405,6 +447,7 @@ fn parse_run_flags(slice: &[String], default_daemon: bool) -> Result<CliAction, 
         memory_monitor,
         daemon,
         daemon_child,
+        no_autostart,
         workdir: current_workdir(),
     }))
 }
@@ -461,6 +504,7 @@ fn parse_restart_flags(slice: &[String]) -> Result<CliAction, String> {
     let mut memory_override = None;
     let mut foreground = false;
     let mut force = false;
+    let mut no_autostart = false;
     let mut timeout_secs = 10u64;
 
     let mut iter = slice.to_vec().into_iter().peekable();
@@ -504,6 +548,9 @@ fn parse_restart_flags(slice: &[String]) -> Result<CliAction, String> {
             "-f" | "--foreground" => {
                 foreground = true;
             }
+            "--no-autostart" => {
+                no_autostart = true;
+            }
             "--force" => {
                 force = true;
             }
@@ -531,6 +578,7 @@ fn parse_restart_flags(slice: &[String]) -> Result<CliAction, String> {
         memory_override,
         foreground,
         force,
+        no_autostart,
         timeout_secs,
     }))
 }
@@ -712,6 +760,125 @@ fn parse_logout_flags(slice: &[String]) -> Result<CliAction, String> {
     }))
 }
 
+fn sanitize_service_name(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().strip_suffix(".service").unwrap_or(raw.trim());
+    if trimmed.is_empty()
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@'))
+    {
+        return Err(format!(
+            "Nama service tidak valid: '{raw}'. Gunakan huruf, angka, '-', '_', '.', atau '@'."
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn parse_autostart_flags(slice: &[String]) -> Result<CliAction, String> {
+    let mut action: Option<AutostartAction> = None;
+    let mut method = AutostartMethod::Auto;
+    let mut service_name = "wa-bot".to_string();
+    let mut phone_override: Option<Option<String>> = None;
+    let mut data_dir: Option<PathBuf> = None;
+    let mut db_path: Option<PathBuf> = None;
+    let mut pid_file: Option<PathBuf> = None;
+    let mut log_file: Option<PathBuf> = None;
+    let mut memory_override: Option<bool> = None;
+
+    let mut iter = slice.to_vec().into_iter().peekable();
+    while let Some(raw) = iter.next() {
+        let (flag, inline) = split_flag(&raw);
+        match flag {
+            "on" | "enable" | "install" | "start" => {
+                action = Some(AutostartAction::Enable);
+            }
+            "off" | "disable" | "uninstall" | "remove" | "stop" => {
+                action = Some(AutostartAction::Disable);
+            }
+            "status" | "info" | "check" => {
+                action = Some(AutostartAction::Status);
+            }
+            "--systemd" => {
+                method = AutostartMethod::Systemd;
+            }
+            "--user" | "--user-systemd" => {
+                method = AutostartMethod::UserSystemd;
+            }
+            "--cron" => {
+                method = AutostartMethod::Cron;
+            }
+            "--termux" => {
+                method = AutostartMethod::TermuxBoot;
+            }
+            "--method" => {
+                let val = next_flag_value(flag, inline, &mut iter)?.to_lowercase();
+                method = match val.as_str() {
+                    "auto" => AutostartMethod::Auto,
+                    "systemd" | "system" => AutostartMethod::Systemd,
+                    "user" | "user-systemd" | "systemd-user" => AutostartMethod::UserSystemd,
+                    "cron" | "crontab" => AutostartMethod::Cron,
+                    "termux" | "termux-boot" => AutostartMethod::TermuxBoot,
+                    other => {
+                        return Err(format!(
+                            "Metode autostart tidak dikenal: '{other}'. Pilihan: auto, systemd, user, cron, termux."
+                        ));
+                    }
+                };
+            }
+            "--name" | "--service" => {
+                let val = next_flag_value(flag, inline, &mut iter)?;
+                service_name = sanitize_service_name(&val)?;
+            }
+            "-p" | "--phone" => {
+                let val = next_flag_value(flag, inline, &mut iter)?;
+                let cleaned = clean_phone_digits(&val)
+                    .ok_or_else(|| format!("Nomor telepon tidak valid: '{val}'"))?;
+                phone_override = Some(Some(cleaned));
+            }
+            "--no-phone" => {
+                phone_override = Some(None);
+            }
+            "--data-dir" => {
+                let val = next_flag_value(flag, inline, &mut iter)?;
+                data_dir = Some(absolutize_path(Path::new(&val)));
+            }
+            "--db" => {
+                let val = next_flag_value(flag, inline, &mut iter)?;
+                db_path = Some(absolutize_path(Path::new(&val)));
+            }
+            "--pid-file" => {
+                let val = next_flag_value(flag, inline, &mut iter)?;
+                pid_file = Some(absolutize_path(Path::new(&val)));
+            }
+            "--log-file" => {
+                let val = next_flag_value(flag, inline, &mut iter)?;
+                log_file = Some(absolutize_path(Path::new(&val)));
+            }
+            "-m" | "--memory" | "-mem" => {
+                memory_override = Some(true);
+            }
+            "--no-memory" => {
+                memory_override = Some(false);
+            }
+            other => {
+                return Err(format!("Opsi/subperintah tidak dikenal untuk autostart: '{other}'"));
+            }
+        }
+    }
+
+    Ok(CliAction::Autostart(AutostartConfig {
+        action: action.unwrap_or(AutostartAction::Status),
+        method,
+        service_name,
+        phone_override,
+        data_dir,
+        db_path,
+        pid_file,
+        log_file,
+        memory_override,
+    }))
+}
+
 pub fn print_help(topic: Option<&str>) {
     let bin = invoked_bin_name();
     let version = env!("CARGO_PKG_VERSION");
@@ -732,8 +899,9 @@ pub fn print_help(topic: Option<&str>) {
                        --pid-file <PATH>  Path file PID (default: <data-dir>/wabot.pid)\n\
                        --log-file <PATH>  Path file log daemon (default: <data-dir>/wabot.log)\n\
                    -m, --memory           Aktifkan monitor penggunaan RAM realtime\n\
-                   -d, --daemon           Jalankan di background (detached)\n\
+                   -d, --daemon           Jalankan di background (auto-start saat reboot aktif default)\n\
                    -f, --foreground       Jalankan di foreground\n\
+                       --no-autostart     Jangan pasang auto-start saat reboot secara otomatis\n\
                    -h, --help             Tampilkan bantuan ini"
             );
         }
@@ -769,6 +937,7 @@ pub fn print_help(topic: Option<&str>) {
                        --no-memory        Nonaktifkan monitor RAM\n\
                    -d, --daemon           Jalankan ulang di background (default)\n\
                    -f, --foreground       Jalankan ulang di foreground\n\
+                       --no-autostart     Jangan pasang auto-start saat reboot secara otomatis\n\
                        --force            Paksa hentikan proses lama dengan SIGKILL\n\
                        --timeout <DETIK>  Batas tunggu stop proses lama (default: 10)\n\
                    -h, --help             Tampilkan bantuan ini"
@@ -831,6 +1000,36 @@ pub fn print_help(topic: Option<&str>) {
                    -h, --help             Tampilkan bantuan ini"
             );
         }
+        Some("autostart") | Some("boot") | Some("service") => {
+            println!(
+                "{bin} {version} ({short_sha})\n\n\
+                 PENGGUNAAN:\n\
+                   {bin} autostart <on|off|status> [OPSI]\n\n\
+                 DESKRIPSI:\n\
+                   Memasang atau menghapus auto-start otomatis saat VPS reboot langsung\n\
+                   dari binary (systemd service / cron @reboot / Termux:Boot).\n\n\
+                 SUBPERINTAH:\n\
+                   on / enable       Aktifkan auto-start saat boot & jalankan service\n\
+                   off / disable     Hentikan & hapus auto-start\n\
+                   status            Cek status auto-start yang terpasang (default)\n\n\
+                 OPSI:\n\
+                       --systemd          Paksa gunakan systemd system service (butuh sudo/root)\n\
+                       --user             Gunakan systemd --user service\n\
+                       --cron             Paksa gunakan cron @reboot\n\
+                       --termux           Gunakan ~/.termux/boot/ (Termux Android)\n\
+                       --name <NAMA>      Nama service systemd/tag (default: wa-bot)\n\
+                       --data-dir <PATH>  Folder data persisten (default: ~/.local/share/wabot)\n\
+                       --db <PATH>        Path file SQLite sesi\n\
+                   -p, --phone <NOMOR>    Nomor WhatsApp untuk pairing code\n\
+                   -m, --memory           Aktifkan monitor penggunaan RAM\n\
+                   -h, --help             Tampilkan bantuan ini\n\n\
+                 CONTOH:\n\
+                   sudo {bin} autostart on\n\
+                   {bin} autostart on\n\
+                   {bin} autostart status\n\
+                   sudo {bin} autostart off"
+            );
+        }
         _ => {
             println!(
                 "{bin} {version} ({short_sha}) — WhatsApp Bot CLI\n\n\
@@ -842,6 +1041,7 @@ pub fn print_help(topic: Option<&str>) {
                    start      Jalankan bot di background (daemon)\n\
                    stop       Hentikan bot yang sedang berjalan\n\
                    restart    Restart bot (menghentikan lalu menyalakan ulang)\n\
+                   autostart  Pasang/hapus auto-start otomatis saat VPS reboot\n\
                    logout     Hapus sesi WhatsApp agar bisa pairing ulang\n\
                    status     Cek status, PID, uptime, dan RAM bot\n\
                    logs       Lihat atau ikuti log bot daemon\n\
@@ -851,6 +1051,7 @@ pub fn print_help(topic: Option<&str>) {
                  CONTOH:\n\
                    {bin} run --phone 628123456789\n\
                    {bin} start --phone 628123456789 -m\n\
+                   sudo {bin} autostart on\n\
                    {bin} status\n\
                    {bin} logs -f\n\
                    {bin} update --restart\n\
@@ -1064,6 +1265,20 @@ pub fn start_daemon(cfg: &RunConfig) -> Result<(), String> {
     ensure_parent_dir(&cfg.log_file);
     ensure_parent_dir(&cfg.pid_file);
 
+    #[cfg(unix)]
+    if !cfg.no_autostart && is_systemd_running() && is_root_user() {
+        let service_name = "wa-bot";
+        if is_systemd_service_active(service_name) {
+            let bin = invoked_bin_name();
+            return Err(format!(
+                "Bot sudah berjalan sebagai systemd service ({service_name}.service). Gunakan '{bin} stop' atau '{bin} restart'."
+            ));
+        }
+        if start_daemon_via_systemd(cfg, &exe_path, service_name)? {
+            return Ok(());
+        }
+    }
+
     let log_stdout = OpenOptions::new()
         .create(true)
         .append(true)
@@ -1148,6 +1363,12 @@ pub fn start_daemon(cfg: &RunConfig) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(100));
     }
 
+    let autostart_label = if cfg.no_autostart {
+        None
+    } else {
+        ensure_default_autostart_passive_inner(cfg, &exe_path, false)
+    };
+
     let bin = invoked_bin_name();
     println!("[+] Bot berjalan di background.");
     println!("    PID      : {child_pid}");
@@ -1155,6 +1376,9 @@ pub fn start_daemon(cfg: &RunConfig) -> Result<(), String> {
     println!("    Database : {}", cfg.db_path.display());
     println!("    PID file : {}", cfg.pid_file.display());
     println!("    Log file : {}", cfg.log_file.display());
+    if let Some(label) = autostart_label {
+        println!("    Autostart: AKTIF ({label})");
+    }
     if let Some(ref phone) = cfg.phone {
         println!("    Pairing  : {phone} (cek '{bin} logs -f' untuk kode pairing)");
     } else {
@@ -1205,7 +1429,20 @@ pub fn stop_bot(cfg: &StopConfig) -> Result<bool, String> {
 
     #[cfg(unix)]
     {
-        if cfg.force {
+        if let Some((unit, is_user)) = systemd_unit_for_pid(pid) {
+            if is_user {
+                println!("Menghentikan bot systemd --user ({unit}, PID {pid})...");
+                run_cmd_checked(Command::new("systemctl").args(["--user", "stop", &unit]))?;
+            } else if is_root_user() {
+                println!("Menghentikan bot systemd ({unit}, PID {pid})...");
+                run_cmd_checked(Command::new("systemctl").args(["stop", &unit]))?;
+            } else {
+                let bin = invoked_bin_name();
+                return Err(format!(
+                    "Bot sedang dikelola systemd ({unit}). Hentikan dengan: sudo {bin} stop"
+                ));
+            }
+        } else if cfg.force {
             println!("Menghentikan paksa bot (PID {pid}) dengan SIGKILL...");
             send_signal(pid, libc::SIGKILL)?;
         } else {
@@ -1297,6 +1534,7 @@ pub fn build_restart_run_config(cfg: &RestartConfig) -> RunConfig {
         memory_monitor,
         daemon: !cfg.foreground,
         daemon_child: false,
+        no_autostart: cfg.no_autostart,
         workdir,
     }
 }
@@ -1765,6 +2003,12 @@ pub fn run_update(cfg: &UpdateConfig) -> Result<(), String> {
 
     match (running_pid, cfg.restart) {
         (Some(pid), true) => {
+            #[cfg(unix)]
+            if is_systemd_service_active("wa-bot") {
+                println!("Merestart systemd service wa-bot (PID {pid}) dengan binary baru...");
+                run_cmd_checked(Command::new("systemctl").args(["restart", "wa-bot"]))?;
+                return Ok(());
+            }
             println!("Merestart bot (PID {pid}) dengan binary baru...");
             #[cfg(unix)]
             {
@@ -1882,6 +2126,1115 @@ pub fn run_logout(cfg: &LogoutConfig) -> Result<(), String> {
     println!("    Pengaturan bot (bot_settings.json, jadwal, skor) tetap dipertahankan.");
     println!("    Jalankan '{bin} run --phone <NOMOR>' atau '{bin} start --phone <NOMOR>' untuk pairing ulang.");
     Ok(())
+}
+
+fn systemd_quote(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b':' | b'=' | b'@'))
+    {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    for ch in arg.chars() {
+        if matches!(ch, '"' | '\\' | '$' | '%') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('"');
+    out
+}
+
+fn sh_quote(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b':' | b'=' | b'@'))
+    {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('\'');
+    for ch in arg.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+fn has_cli_tool(name: &str) -> bool {
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&paths).any(|dir| dir.join(name).is_file())
+}
+
+fn run_cmd_checked(cmd: &mut Command) -> Result<(), String> {
+    let out = cmd
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("Gagal menjalankan perintah sistem: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let detail = if !stderr.is_empty() { stderr } else { stdout };
+    if detail.is_empty() {
+        Err(format!("Perintah sistem gagal (status: {})", out.status))
+    } else {
+        Err(detail)
+    }
+}
+
+fn is_systemd_running() -> bool {
+    Path::new("/run/systemd/system").is_dir() && has_cli_tool("systemctl")
+}
+
+fn is_systemd_service_active(service_name: &str) -> bool {
+    if !is_systemd_running() {
+        return false;
+    }
+    Command::new("systemctl")
+        .args(["is-active", "--quiet", service_name])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn is_user_systemd_service_active(service_name: &str) -> bool {
+    if !is_systemd_running() {
+        return false;
+    }
+    Command::new("systemctl")
+        .args(["--user", "is-active", "--quiet", service_name])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn systemd_major_version() -> Option<u32> {
+    let out = Command::new("systemctl")
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let txt = String::from_utf8_lossy(&out.stdout);
+    let first_line = txt.lines().next()?;
+    first_line
+        .split_whitespace()
+        .find_map(|tok| tok.parse::<u32>().ok())
+}
+
+fn is_termux_env() -> bool {
+    cfg!(target_os = "android")
+        || Path::new("/data/data/com.termux").exists()
+        || std::env::var_os("TERMUX_VERSION").is_some()
+}
+
+#[cfg(unix)]
+fn is_root_user() -> bool {
+    unsafe { libc::geteuid() == 0 }
+}
+
+#[cfg(not(unix))]
+fn is_root_user() -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn sudo_user_info() -> Option<(String, PathBuf)> {
+    if !is_root_user() {
+        return None;
+    }
+    let user = std::env::var("SUDO_USER").ok()?;
+    let user = user.trim();
+    if user.is_empty() || user == "root" {
+        return None;
+    }
+    let passwd = fs::read_to_string("/etc/passwd").ok()?;
+    for line in passwd.lines() {
+        let mut cols = line.split(':');
+        let name = cols.next()?;
+        if name == user {
+            let _pw = cols.next()?;
+            let _uid = cols.next()?;
+            let _gid = cols.next()?;
+            let _gecos = cols.next()?;
+            let home = cols.next()?;
+            if !home.is_empty() {
+                return Some((user.to_string(), PathBuf::from(home)));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(unix))]
+fn sudo_user_info() -> Option<(String, PathBuf)> {
+    None
+}
+
+fn current_user_home() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| sudo_user_info().map(|(_, h)| h))
+}
+
+fn resolve_autostart_run_config(cfg: &AutostartConfig) -> (RunConfig, Option<String>) {
+    let sudo_info = sudo_user_info();
+    let default_dir = resolve_data_dir(None);
+    let data_dir = if let Some(ref explicit) = cfg.data_dir {
+        explicit.clone()
+    } else if std::env::var_os("WA_DATA_DIR").is_some_and(|v| !v.is_empty()) {
+        default_dir
+    } else if default_dir.join("whatsapp.db").exists() || default_dir.join("wabot.state.json").exists() {
+        default_dir
+    } else if let Some((_, ref sudo_home)) = sudo_info {
+        let sudo_dir = sudo_home.join(".local").join("share").join("wabot");
+        if sudo_dir.join("whatsapp.db").exists() || sudo_dir.join("wabot.state.json").exists() {
+            sudo_dir
+        } else {
+            default_dir
+        }
+    } else {
+        default_dir
+    };
+
+    let pid_file = cfg
+        .pid_file
+        .clone()
+        .unwrap_or_else(|| default_pid_path(&data_dir));
+    let saved = load_state(&pid_file);
+
+    let phone = match &cfg.phone_override {
+        Some(explicit) => explicit.clone(),
+        None => saved
+            .as_ref()
+            .and_then(|s| s.phone.clone())
+            .or_else(default_phone_env),
+    };
+
+    let db_path = cfg
+        .db_path
+        .clone()
+        .or_else(|| saved.as_ref().and_then(|s| s.db_path.clone()))
+        .unwrap_or_else(|| absolutize_path(&default_db_path(&data_dir)));
+
+    let log_file = cfg
+        .log_file
+        .clone()
+        .or_else(|| saved.as_ref().and_then(|s| s.log_path.clone()))
+        .unwrap_or_else(|| absolutize_path(&default_log_path(&data_dir)));
+
+    let memory_monitor = cfg
+        .memory_override
+        .unwrap_or_else(|| saved.as_ref().map(|s| s.memory_monitor).unwrap_or(false));
+
+    let workdir = saved
+        .as_ref()
+        .and_then(|s| s.workdir.clone())
+        .filter(|p| p.is_dir())
+        .or_else(|| sudo_info.as_ref().map(|(_, h)| h.clone()).filter(|p| p.is_dir()))
+        .or_else(current_user_home)
+        .unwrap_or_else(current_workdir);
+
+    let service_user = if let Some((ref uname, _)) = sudo_info {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let exe_uid = std::env::current_exe()
+                .ok()
+                .and_then(|p| fs::metadata(p).ok())
+                .map(|m| m.uid());
+            let sudo_uid = std::env::var("SUDO_UID")
+                .ok()
+                .and_then(|v| v.parse::<u32>().ok());
+            if exe_uid.is_some() && exe_uid == sudo_uid {
+                Some(uname.clone())
+            } else {
+                None
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = uname;
+            None
+        }
+    } else {
+        None
+    };
+
+    let run_cfg = RunConfig {
+        phone,
+        data_dir,
+        db_path,
+        pid_file,
+        log_file,
+        memory_monitor,
+        daemon: false,
+        daemon_child: false,
+        no_autostart: false,
+        workdir,
+    };
+    (run_cfg, service_user)
+}
+
+#[cfg(unix)]
+fn parse_systemd_unit_from_cgroup(cgroup: &str) -> Option<(String, bool)> {
+    for line in cgroup.lines() {
+        let Some(path) = line.rsplit(':').next() else {
+            continue;
+        };
+        if !path.contains(".service") {
+            continue;
+        }
+        let is_user = path.contains("/user.slice/") || path.contains("user@");
+        for seg in path.rsplit('/') {
+            if seg.ends_with(".service") {
+                return Some((seg.to_string(), is_user));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn systemd_unit_for_pid(pid: u32) -> Option<(String, bool)> {
+    let cgroup = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+    parse_systemd_unit_from_cgroup(&cgroup)
+}
+
+#[cfg(unix)]
+fn detect_sudo_service_user(exe_path: &Path) -> Option<String> {
+    let (uname, _) = sudo_user_info()?;
+    use std::os::unix::fs::MetadataExt;
+    let exe_uid = fs::metadata(exe_path).ok().map(|m| m.uid());
+    let sudo_uid = std::env::var("SUDO_UID")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok());
+    if exe_uid.is_some() && exe_uid == sudo_uid {
+        Some(uname)
+    } else {
+        None
+    }
+}
+
+#[cfg(unix)]
+fn start_daemon_via_systemd(
+    cfg: &RunConfig,
+    exe_path: &Path,
+    service_name: &str,
+) -> Result<bool, String> {
+    let unit_path = systemd_unit_path(service_name);
+    let supports_append = systemd_major_version().is_some_and(|v| v >= 240);
+    let service_user = detect_sudo_service_user(exe_path);
+    let content = build_systemd_unit_content(
+        service_name,
+        exe_path,
+        cfg,
+        service_user.as_deref(),
+        false,
+        supports_append,
+    );
+
+    let needs_write = fs::read_to_string(&unit_path).ok().as_deref() != Some(content.as_str());
+    if needs_write {
+        ensure_parent_dir(&unit_path);
+        fs::write(&unit_path, &content)
+            .map_err(|e| format!("Gagal menulis file unit {}: {e}", unit_path.display()))?;
+        run_cmd_checked(Command::new("systemctl").arg("daemon-reload"))?;
+    }
+
+    run_cmd_checked(Command::new("systemctl").args(["enable", service_name]))?;
+    run_cmd_checked(Command::new("systemctl").args(["restart", service_name]))?;
+
+    let deadline = Instant::now() + Duration::from_millis(2000);
+    let mut active_pid = None;
+    while Instant::now() < deadline {
+        if let Some(pid) = read_pid_file(&cfg.pid_file) {
+            if is_raw_pid_alive(pid) {
+                active_pid = Some(pid);
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    if !is_systemd_service_active(service_name) {
+        let tail = read_tail_lines(&cfg.log_file, 15);
+        let mut msg = format!(
+            "Systemd service {service_name}.service gagal tetap aktif saat startup."
+        );
+        if !tail.is_empty() {
+            msg.push_str("\nLog terakhir:\n");
+            for line in tail {
+                msg.push_str("  ");
+                msg.push_str(&line);
+                msg.push('\n');
+            }
+        }
+        return Err(msg);
+    }
+
+    let bin = invoked_bin_name();
+    println!("[+] Bot berjalan di background via systemd (auto-start saat reboot AKTIF).");
+    println!("    Service  : {service_name}.service ({})", unit_path.display());
+    if let Some(pid) = active_pid {
+        println!("    PID      : {pid}");
+    }
+    println!("    Data dir : {}", cfg.data_dir.display());
+    println!("    Database : {}", cfg.db_path.display());
+    println!("    PID file : {}", cfg.pid_file.display());
+    println!("    Log file : {}", cfg.log_file.display());
+    if let Some(ref phone) = cfg.phone {
+        println!("    Pairing  : {phone} (cek '{bin} logs -f' untuk kode pairing)");
+    } else {
+        println!("    Log      : '{bin} logs -f'");
+    }
+    Ok(true)
+}
+
+pub fn ensure_default_autostart_passive(cfg: &RunConfig) -> Option<&'static str> {
+    #[cfg(unix)]
+    {
+        if cfg.no_autostart || cfg.daemon_child || std::env::var_os("INVOCATION_ID").is_some() {
+            return None;
+        }
+        let Ok(exe_path) = std::env::current_exe() else {
+            return None;
+        };
+        ensure_default_autostart_passive_inner(cfg, &exe_path, true)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = cfg;
+        None
+    }
+}
+
+#[cfg(unix)]
+fn ensure_default_autostart_passive_inner(
+    cfg: &RunConfig,
+    exe_path: &Path,
+    enable_systemd_only: bool,
+) -> Option<&'static str> {
+    let service_name = "wa-bot";
+    if is_termux_env() {
+        use std::os::unix::fs::PermissionsExt;
+        let script_path = termux_boot_script_path(service_name)?;
+        let cmd = build_exec_start_args(exe_path, cfg, "start")
+            .into_iter()
+            .map(|a| sh_quote(&a))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let script = format!("#!/data/data/com.termux/files/usr/bin/sh\ntermux-wake-lock\n{cmd}\n");
+        if fs::read_to_string(&script_path).ok().as_deref() != Some(script.as_str()) {
+            ensure_parent_dir(&script_path);
+            if fs::write(&script_path, &script).is_err() {
+                return None;
+            }
+            if let Ok(meta) = fs::metadata(&script_path) {
+                let mut perms = meta.permissions();
+                perms.set_mode(0o755);
+                let _ = fs::set_permissions(&script_path, perms);
+            }
+        }
+        return Some("Termux:Boot");
+    }
+
+    if enable_systemd_only && is_systemd_running() && is_root_user() {
+        let unit_path = systemd_unit_path(service_name);
+        let supports_append = systemd_major_version().is_some_and(|v| v >= 240);
+        let service_user = detect_sudo_service_user(exe_path);
+        let content = build_systemd_unit_content(
+            service_name,
+            exe_path,
+            cfg,
+            service_user.as_deref(),
+            false,
+            supports_append,
+        );
+        let needs_write = fs::read_to_string(&unit_path).ok().as_deref() != Some(content.as_str());
+        if needs_write {
+            ensure_parent_dir(&unit_path);
+            if fs::write(&unit_path, &content).is_err() {
+                return None;
+            }
+            let _ = Command::new("systemctl")
+                .arg("daemon-reload")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        let enabled = Command::new("systemctl")
+            .args(["is-enabled", "--quiet", service_name])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !enabled {
+            let ok = Command::new("systemctl")
+                .args(["enable", service_name])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if !ok {
+                return None;
+            }
+        }
+        return Some("systemd");
+    }
+
+    if has_cli_tool("crontab") {
+        let existing = read_crontab().ok()?;
+        let line = build_cron_autostart_line(exe_path, cfg, service_name);
+        if !existing.lines().any(|l| l.trim() == line) {
+            let updated = upsert_cron_autostart_line(&existing, &line, service_name);
+            write_crontab(&updated).ok()?;
+        }
+        return Some("cron @reboot");
+    }
+
+    None
+}
+
+fn build_exec_start_args(exe: &Path, run_cfg: &RunConfig, subcommand: &str) -> Vec<String> {
+    let mut parts = vec![
+        exe.to_string_lossy().into_owned(),
+        subcommand.to_string(),
+        "--data-dir".to_string(),
+        run_cfg.data_dir.to_string_lossy().into_owned(),
+        "--db".to_string(),
+        run_cfg.db_path.to_string_lossy().into_owned(),
+        "--pid-file".to_string(),
+        run_cfg.pid_file.to_string_lossy().into_owned(),
+        "--log-file".to_string(),
+        run_cfg.log_file.to_string_lossy().into_owned(),
+    ];
+    if let Some(ref phone) = run_cfg.phone {
+        parts.push("--phone".to_string());
+        parts.push(phone.clone());
+    }
+    if run_cfg.memory_monitor {
+        parts.push("--memory".to_string());
+    }
+    parts
+}
+
+fn build_systemd_unit_content(
+    service_name: &str,
+    exe: &Path,
+    run_cfg: &RunConfig,
+    service_user: Option<&str>,
+    is_user_unit: bool,
+    supports_append_log: bool,
+) -> String {
+    let exec_cmd = build_exec_start_args(exe, run_cfg, "run")
+        .into_iter()
+        .map(|a| systemd_quote(&a))
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let mut unit = String::new();
+    unit.push_str("[Unit]\n");
+    unit.push_str(&format!("Description=WhatsApp Bot ({service_name})\n"));
+    if is_user_unit {
+        unit.push_str("After=network-online.target default.target\n");
+    } else {
+        unit.push_str("After=network-online.target\n");
+        unit.push_str("Wants=network-online.target\n");
+    }
+    unit.push('\n');
+    unit.push_str("[Service]\n");
+    unit.push_str("Type=simple\n");
+    if !is_user_unit {
+        if let Some(user) = service_user {
+            unit.push_str(&format!("User={user}\n"));
+        }
+    }
+    unit.push_str(&format!(
+        "WorkingDirectory={}\n",
+        systemd_quote(&run_cfg.workdir.to_string_lossy())
+    ));
+    unit.push_str(&format!(
+        "Environment={}\n",
+        systemd_quote(&format!("WA_DATA_DIR={}", run_cfg.data_dir.display()))
+    ));
+    unit.push_str(&format!("ExecStart={exec_cmd}\n"));
+    unit.push_str("Restart=always\n");
+    unit.push_str("RestartSec=5\n");
+    unit.push_str("KillSignal=SIGTERM\n");
+    unit.push_str("TimeoutStopSec=15\n");
+    if supports_append_log {
+        let log_q = systemd_quote(&run_cfg.log_file.to_string_lossy());
+        unit.push_str(&format!("StandardOutput=append:{log_q}\n"));
+        unit.push_str(&format!("StandardError=append:{log_q}\n"));
+    }
+    unit.push('\n');
+    unit.push_str("[Install]\n");
+    if is_user_unit {
+        unit.push_str("WantedBy=default.target\n");
+    } else {
+        unit.push_str("WantedBy=multi-user.target\n");
+    }
+    unit
+}
+
+fn cron_marker(service_name: &str) -> String {
+    format!("# wa-bot-autostart:{service_name}")
+}
+
+fn is_cron_autostart_line(line: &str, service_name: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.ends_with(&cron_marker(service_name)) {
+        return true;
+    }
+    service_name == "wa-bot" && trimmed.ends_with("# wa-bot-autostart")
+}
+
+fn build_cron_autostart_line(exe: &Path, run_cfg: &RunConfig, service_name: &str) -> String {
+    let cmd = build_exec_start_args(exe, run_cfg, "start")
+        .into_iter()
+        .map(|a| sh_quote(&a))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!("@reboot {cmd} {}", cron_marker(service_name))
+}
+
+fn upsert_cron_autostart_line(existing: &str, new_line: &str, service_name: &str) -> String {
+    let mut lines: Vec<&str> = existing
+        .lines()
+        .filter(|l| !is_cron_autostart_line(l, service_name))
+        .collect();
+    while lines.last().is_some_and(|l| l.trim().is_empty()) {
+        lines.pop();
+    }
+    let mut out = lines.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out.push_str(new_line);
+    out.push('\n');
+    out
+}
+
+fn remove_cron_autostart_lines(existing: &str, service_name: &str) -> (String, usize) {
+    let mut removed = 0usize;
+    let mut lines: Vec<&str> = Vec::new();
+    for line in existing.lines() {
+        if is_cron_autostart_line(line, service_name) {
+            removed += 1;
+        } else {
+            lines.push(line);
+        }
+    }
+    while lines.last().is_some_and(|l| l.trim().is_empty()) {
+        lines.pop();
+    }
+    let mut out = lines.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    (out, removed)
+}
+
+fn read_crontab() -> Result<String, String> {
+    let out = Command::new("crontab")
+        .arg("-l")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("Gagal menjalankan crontab: {e}"))?;
+    if out.status.success() {
+        return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr).to_lowercase();
+    if stderr.contains("no crontab") {
+        return Ok(String::new());
+    }
+    Err(format!(
+        "Gagal membaca crontab: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    ))
+}
+
+fn write_crontab(content: &str) -> Result<(), String> {
+    if content.trim().is_empty() {
+        let out = Command::new("crontab")
+            .arg("-r")
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("Gagal menghapus crontab: {e}"))?;
+        if out.status.success() {
+            return Ok(());
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr).to_lowercase();
+        if stderr.contains("no crontab") {
+            return Ok(());
+        }
+        return Err(format!(
+            "Gagal membersihkan crontab: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+
+    let mut child = Command::new("crontab")
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Gagal menjalankan crontab -: {e}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(content.as_bytes())
+            .map_err(|e| format!("Gagal menulis entri ke crontab: {e}"))?;
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("Gagal menunggu crontab: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "Gagal menyimpan crontab: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+fn systemd_unit_path(service_name: &str) -> PathBuf {
+    PathBuf::from("/etc/systemd/system").join(format!("{service_name}.service"))
+}
+
+fn user_systemd_unit_path(service_name: &str) -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| current_user_home().map(|h| h.join(".config")))?;
+    Some(base.join("systemd").join("user").join(format!("{service_name}.service")))
+}
+
+fn termux_boot_script_path(service_name: &str) -> Option<PathBuf> {
+    current_user_home().map(|h| h.join(".termux").join("boot").join(service_name))
+}
+
+fn resolve_autostart_method(requested: AutostartMethod) -> Result<AutostartMethod, String> {
+    match requested {
+        AutostartMethod::Auto => {
+            if is_termux_env() {
+                Ok(AutostartMethod::TermuxBoot)
+            } else if is_systemd_running() && is_root_user() {
+                Ok(AutostartMethod::Systemd)
+            } else if has_cli_tool("crontab") {
+                Ok(AutostartMethod::Cron)
+            } else if is_systemd_running() {
+                Ok(AutostartMethod::UserSystemd)
+            } else {
+                Err(
+                    "Tidak ditemukan systemd maupun crontab di sistem ini untuk memasang autostart."
+                        .to_string(),
+                )
+            }
+        }
+        other => Ok(other),
+    }
+}
+
+fn stop_unmanaged_bot_before_systemd(pid_file: &Path, service_name: &str, user_mode: bool) -> Result<(), String> {
+    let state = load_state(pid_file);
+    let hint = state.as_ref().and_then(|s| s.exe_name.as_deref());
+    let Some(pid) = read_pid_file(pid_file) else {
+        return Ok(());
+    };
+    if !is_bot_pid_alive(pid, hint) {
+        let _ = fs::remove_file(pid_file);
+        return Ok(());
+    }
+    let managed = if user_mode {
+        is_user_systemd_service_active(service_name)
+    } else {
+        is_systemd_service_active(service_name)
+    };
+    if managed {
+        return Ok(());
+    }
+    let stop_cfg = StopConfig {
+        pid_file: pid_file.to_path_buf(),
+        force: false,
+        timeout_secs: 10,
+    };
+    stop_bot(&stop_cfg)?;
+    Ok(())
+}
+
+pub fn run_autostart(cfg: &AutostartConfig) -> Result<(), String> {
+    #[cfg(not(unix))]
+    {
+        let _ = cfg;
+        return Err("Perintah autostart hanya didukung di sistem Unix/Linux/Termux.".to_string());
+    }
+
+    #[cfg(unix)]
+    match cfg.action {
+        AutostartAction::Enable => run_autostart_enable(cfg),
+        AutostartAction::Disable => run_autostart_disable(cfg),
+        AutostartAction::Status => {
+            run_autostart_status(cfg);
+            Ok(())
+        }
+    }
+}
+
+#[cfg(unix)]
+fn run_autostart_enable(cfg: &AutostartConfig) -> Result<(), String> {
+    let bin = invoked_bin_name();
+    let method = resolve_autostart_method(cfg.method)?;
+    let exe_path = std::env::current_exe()
+        .map_err(|e| format!("Gagal mendapatkan path binary saat ini: {e}"))?;
+    let (run_cfg, service_user) = resolve_autostart_run_config(cfg);
+
+    let _ = fs::create_dir_all(&run_cfg.data_dir);
+    ensure_parent_dir(&run_cfg.db_path);
+    ensure_parent_dir(&run_cfg.pid_file);
+    ensure_parent_dir(&run_cfg.log_file);
+
+    match method {
+        AutostartMethod::Systemd => {
+            if !is_systemd_running() {
+                return Err("systemd tidak aktif di VPS ini. Gunakan '--cron' untuk memakai cron @reboot.".to_string());
+            }
+            if !is_root_user() {
+                return Err(format!(
+                    "Memasang systemd service sistem membutuhkan akses root. Jalankan: sudo {bin} autostart on"
+                ));
+            }
+            let unit_path = systemd_unit_path(&cfg.service_name);
+            let supports_append = systemd_major_version().is_some_and(|v| v >= 240);
+            let content = build_systemd_unit_content(
+                &cfg.service_name,
+                &exe_path,
+                &run_cfg,
+                service_user.as_deref(),
+                false,
+                supports_append,
+            );
+
+            stop_unmanaged_bot_before_systemd(&run_cfg.pid_file, &cfg.service_name, false)?;
+
+            ensure_parent_dir(&unit_path);
+            fs::write(&unit_path, content).map_err(|e| {
+                format!("Gagal menulis file unit {}: {e}", unit_path.display())
+            })?;
+
+            run_cmd_checked(Command::new("systemctl").arg("daemon-reload"))?;
+            run_cmd_checked(Command::new("systemctl").args(["enable", &cfg.service_name]))?;
+            run_cmd_checked(Command::new("systemctl").args(["restart", &cfg.service_name]))?;
+
+            println!("[+] Autostart systemd berhasil dipasang & diaktifkan.");
+            println!("    Service  : {}.service ({})", cfg.service_name, unit_path.display());
+            println!("    Binary   : {}", exe_path.display());
+            println!("    Data dir : {}", run_cfg.data_dir.display());
+            println!("    Cek log  : {} logs -f", bin);
+            println!("    Status   : systemctl status {}", cfg.service_name);
+            Ok(())
+        }
+        AutostartMethod::UserSystemd => {
+            if !is_systemd_running() {
+                return Err("systemd tidak aktif di VPS ini. Gunakan '--cron' untuk memakai cron @reboot.".to_string());
+            }
+            let unit_path = user_systemd_unit_path(&cfg.service_name)
+                .ok_or_else(|| "Gagal menentukan folder ~/.config/systemd/user".to_string())?;
+            let supports_append = systemd_major_version().is_some_and(|v| v >= 240);
+            let content = build_systemd_unit_content(
+                &cfg.service_name,
+                &exe_path,
+                &run_cfg,
+                None,
+                true,
+                supports_append,
+            );
+
+            stop_unmanaged_bot_before_systemd(&run_cfg.pid_file, &cfg.service_name, true)?;
+
+            ensure_parent_dir(&unit_path);
+            fs::write(&unit_path, content).map_err(|e| {
+                format!("Gagal menulis file unit {}: {e}", unit_path.display())
+            })?;
+
+            run_cmd_checked(Command::new("systemctl").args(["--user", "daemon-reload"]))?;
+            run_cmd_checked(
+                Command::new("systemctl").args(["--user", "enable", &cfg.service_name]),
+            )?;
+            run_cmd_checked(
+                Command::new("systemctl").args(["--user", "restart", &cfg.service_name]),
+            )?;
+
+            let linger_ok = std::env::var("USER")
+                .ok()
+                .filter(|u| !u.is_empty())
+                .is_some_and(|u| {
+                    Command::new("loginctl")
+                        .args(["enable-linger", &u])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .is_ok_and(|s| s.success())
+                });
+
+            println!("[+] Autostart systemd (--user) berhasil dipasang & diaktifkan.");
+            println!("    Service  : {} ({})", cfg.service_name, unit_path.display());
+            println!("    Data dir : {}", run_cfg.data_dir.display());
+            if !linger_ok {
+                println!(
+                    "    Catatan  : Agar user service otomatis jalan sebelum login SSH, jalankan: sudo loginctl enable-linger $USER (atau gunakan 'sudo {bin} autostart on')."
+                );
+            }
+            Ok(())
+        }
+        AutostartMethod::Cron => {
+            if !has_cli_tool("crontab") {
+                return Err("Perintah 'crontab' tidak ditemukan di sistem ini.".to_string());
+            }
+            let existing = read_crontab()?;
+            let line = build_cron_autostart_line(&exe_path, &run_cfg, &cfg.service_name);
+            let updated = upsert_cron_autostart_line(&existing, &line, &cfg.service_name);
+            write_crontab(&updated)?;
+
+            println!("[+] Autostart cron (@reboot) berhasil dipasang.");
+            println!("    Data dir : {}", run_cfg.data_dir.display());
+            println!("    Entri    : {line}");
+
+            let state = load_state(&run_cfg.pid_file);
+            let hint = state.as_ref().and_then(|s| s.exe_name.as_deref());
+            let already_alive = read_pid_file(&run_cfg.pid_file)
+                .is_some_and(|p| is_bot_pid_alive(p, hint));
+            if !already_alive {
+                println!("    Memulai bot daemon sekarang...");
+                start_daemon(&run_cfg)?;
+            }
+            if is_systemd_running() && !is_root_user() {
+                println!(
+                    "    Info     : Mode cron hanya start saat reboot. Jika ingin systemd service dengan auto-restart saat crash, jalankan: sudo {bin} autostart on"
+                );
+            }
+            Ok(())
+        }
+        AutostartMethod::TermuxBoot => {
+            use std::os::unix::fs::PermissionsExt;
+            let script_path = termux_boot_script_path(&cfg.service_name)
+                .ok_or_else(|| "Gagal menentukan folder ~/.termux/boot".to_string())?;
+            ensure_parent_dir(&script_path);
+            let cmd = build_exec_start_args(&exe_path, &run_cfg, "start")
+                .into_iter()
+                .map(|a| sh_quote(&a))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let script = format!(
+                "#!/data/data/com.termux/files/usr/bin/sh\ntermux-wake-lock\n{cmd}\n"
+            );
+            fs::write(&script_path, script).map_err(|e| {
+                format!("Gagal menulis script Termux:Boot {}: {e}", script_path.display())
+            })?;
+            let mut perms = fs::metadata(&script_path)
+                .map_err(|e| format!("Gagal membaca permission {}: {e}", script_path.display()))?
+                .permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&script_path, perms).map_err(|e| {
+                format!("Gagal set executable pada {}: {e}", script_path.display())
+            })?;
+
+            println!("[+] Autostart Termux:Boot berhasil dipasang.");
+            println!("    Script   : {}", script_path.display());
+            println!("    Data dir : {}", run_cfg.data_dir.display());
+            println!("    Pastikan aplikasi pendamping Termux:Boot terpasang dan izin autostart Android aktif.");
+            Ok(())
+        }
+        AutostartMethod::Auto => unreachable!(),
+    }
+}
+
+#[cfg(unix)]
+fn run_autostart_disable(cfg: &AutostartConfig) -> Result<(), String> {
+    let bin = invoked_bin_name();
+    let mut removed_any = false;
+    let check_all = cfg.method == AutostartMethod::Auto;
+
+    if check_all || cfg.method == AutostartMethod::Systemd {
+        let unit_path = systemd_unit_path(&cfg.service_name);
+        if unit_path.exists() {
+            if !is_root_user() {
+                return Err(format!(
+                    "Menghapus systemd service {} membutuhkan akses root. Jalankan: sudo {bin} autostart off",
+                    unit_path.display()
+                ));
+            }
+            if is_systemd_running() {
+                let _ = Command::new("systemctl")
+                    .args(["disable", "--now", &cfg.service_name])
+                    .stdin(Stdio::null())
+                    .status();
+            }
+            fs::remove_file(&unit_path).map_err(|e| {
+                format!("Gagal menghapus file unit {}: {e}", unit_path.display())
+            })?;
+            if is_systemd_running() {
+                let _ = Command::new("systemctl")
+                    .arg("daemon-reload")
+                    .stdin(Stdio::null())
+                    .status();
+            }
+            println!("[+] Systemd service {}.service dihapus.", cfg.service_name);
+            removed_any = true;
+        }
+    }
+
+    if check_all || cfg.method == AutostartMethod::UserSystemd {
+        if let Some(unit_path) = user_systemd_unit_path(&cfg.service_name) {
+            if unit_path.exists() {
+                if is_systemd_running() {
+                    let _ = Command::new("systemctl")
+                        .args(["--user", "disable", "--now", &cfg.service_name])
+                        .stdin(Stdio::null())
+                        .status();
+                }
+                fs::remove_file(&unit_path).map_err(|e| {
+                    format!("Gagal menghapus user unit {}: {e}", unit_path.display())
+                })?;
+                if is_systemd_running() {
+                    let _ = Command::new("systemctl")
+                        .args(["--user", "daemon-reload"])
+                        .stdin(Stdio::null())
+                        .status();
+                }
+                println!("[+] User systemd service {} dihapus.", cfg.service_name);
+                removed_any = true;
+            }
+        }
+    }
+
+    if check_all || cfg.method == AutostartMethod::Cron {
+        if has_cli_tool("crontab") {
+            if let Ok(existing) = read_crontab() {
+                let (updated, count) = remove_cron_autostart_lines(&existing, &cfg.service_name);
+                if count > 0 {
+                    write_crontab(&updated)?;
+                    println!("[+] Entri autostart cron @reboot ({count} baris) dihapus.");
+                    removed_any = true;
+                }
+            }
+        }
+    }
+
+    if check_all || cfg.method == AutostartMethod::TermuxBoot {
+        if let Some(script_path) = termux_boot_script_path(&cfg.service_name) {
+            if script_path.exists() {
+                fs::remove_file(&script_path).map_err(|e| {
+                    format!("Gagal menghapus script {}: {e}", script_path.display())
+                })?;
+                println!("[+] Script Termux:Boot {} dihapus.", script_path.display());
+                removed_any = true;
+            }
+        }
+    }
+
+    if !removed_any {
+        println!("Autostart untuk '{}' memang belum terpasang.", cfg.service_name);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn run_autostart_status(cfg: &AutostartConfig) {
+    let bin = invoked_bin_name();
+    let sys_unit = systemd_unit_path(&cfg.service_name);
+    let user_unit = user_systemd_unit_path(&cfg.service_name);
+    let termux_script = termux_boot_script_path(&cfg.service_name);
+
+    let mut found = false;
+    println!("Service Name : {}", cfg.service_name);
+
+    if sys_unit.exists() {
+        found = true;
+        let enabled = Command::new("systemctl")
+            .args(["is-enabled", &cfg.service_name])
+            .stdin(Stdio::null())
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "unknown".to_string());
+        let active = Command::new("systemctl")
+            .args(["is-active", &cfg.service_name])
+            .stdin(Stdio::null())
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "unknown".to_string());
+        println!("Systemd      : TERPASANG ({})", sys_unit.display());
+        println!("  Boot/Run   : enabled={enabled}, active={active}");
+    }
+
+    if let Some(ref u_path) = user_unit {
+        if u_path.exists() {
+            found = true;
+            println!("User Systemd : TERPASANG ({})", u_path.display());
+        }
+    }
+
+    if has_cli_tool("crontab") {
+        if let Ok(existing) = read_crontab() {
+            let entries: Vec<&str> = existing
+                .lines()
+                .filter(|l| is_cron_autostart_line(l, &cfg.service_name))
+                .collect();
+            if !entries.is_empty() {
+                found = true;
+                println!("Cron @reboot : TERPASANG");
+                for e in entries {
+                    println!("  {e}");
+                }
+            }
+        }
+    }
+
+    if let Some(ref t_path) = termux_script {
+        if t_path.exists() {
+            found = true;
+            println!("Termux:Boot  : TERPASANG ({})", t_path.display());
+        }
+    }
+
+    if !found {
+        println!("Autostart    : NONAKTIF (belum terpasang)");
+        if is_systemd_running() {
+            println!("Aktifkan     : sudo {bin} autostart on   (atau '{bin} autostart on' via cron)");
+        } else {
+            println!("Aktifkan     : {bin} autostart on");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2092,5 +3445,99 @@ mod tests {
             parse_args_from(vec_s(&["logout", "--help"])).expect("logout help"),
             CliAction::Help(Some(ref t)) if t == "logout"
         ));
+    }
+
+    #[test]
+    fn parses_autostart_flags_and_help() {
+        match parse_args_from(vec_s(&["autostart", "on", "--systemd", "--name", "wabot2.service", "-m"]))
+            .expect("autostart on")
+        {
+            CliAction::Autostart(cfg) => {
+                assert_eq!(cfg.action, AutostartAction::Enable);
+                assert_eq!(cfg.method, AutostartMethod::Systemd);
+                assert_eq!(cfg.service_name, "wabot2");
+                assert_eq!(cfg.memory_override, Some(true));
+            }
+            _ => panic!("expected Autostart"),
+        }
+
+        match parse_args_from(vec_s(&["autostart", "off", "--cron"]))
+            .expect("autostart off")
+        {
+            CliAction::Autostart(cfg) => {
+                assert_eq!(cfg.action, AutostartAction::Disable);
+                assert_eq!(cfg.method, AutostartMethod::Cron);
+                assert_eq!(cfg.service_name, "wa-bot");
+            }
+            _ => panic!("expected Autostart"),
+        }
+
+        match parse_args_from(vec_s(&["autostart"])).expect("autostart bare") {
+            CliAction::Autostart(cfg) => {
+                assert_eq!(cfg.action, AutostartAction::Status);
+                assert_eq!(cfg.method, AutostartMethod::Auto);
+            }
+            _ => panic!("expected Autostart"),
+        }
+
+        assert!(matches!(
+            parse_args_from(vec_s(&["autostart", "--help"])).expect("autostart help"),
+            CliAction::Help(Some(ref t)) if t == "autostart"
+        ));
+    }
+
+    #[test]
+    fn formats_systemd_unit_and_cron_lines_cleanly() {
+        let run_cfg = RunConfig {
+            phone: Some("628123".to_string()),
+            data_dir: PathBuf::from("/var/lib/wa bot"),
+            db_path: PathBuf::from("/var/lib/wa bot/whatsapp.db"),
+            pid_file: PathBuf::from("/var/lib/wa bot/wabot.pid"),
+            log_file: PathBuf::from("/var/lib/wa bot/wabot.log"),
+            memory_monitor: true,
+            daemon: false,
+            daemon_child: false,
+            no_autostart: false,
+            workdir: PathBuf::from("/root"),
+        };
+
+        let unit = build_systemd_unit_content(
+            "wa-bot",
+            Path::new("/usr/local/bin/wa-bot"),
+            &run_cfg,
+            None,
+            false,
+            true,
+        );
+        assert!(unit.contains("Type=simple"));
+        assert!(unit.contains("Restart=always"));
+        assert!(unit.contains("ExecStart=/usr/local/bin/wa-bot run --data-dir \"/var/lib/wa bot\""));
+        assert!(unit.contains("StandardOutput=append:\"/var/lib/wa bot/wabot.log\""));
+
+        let cron_line = build_cron_autostart_line(
+            Path::new("/usr/local/bin/wa-bot"),
+            &run_cfg,
+            "wa-bot",
+        );
+        assert!(cron_line.starts_with("@reboot /usr/local/bin/wa-bot start "));
+        assert!(cron_line.contains("'/var/lib/wa bot'"));
+
+        let updated = upsert_cron_autostart_line("0 * * * * echo hi\n@reboot old # wa-bot-autostart:wa-bot\n", &cron_line, "wa-bot");
+        assert!(updated.contains("0 * * * * echo hi"));
+        assert!(!updated.contains("@reboot old"));
+        assert_eq!(updated.lines().filter(|l| l.contains("wa-bot-autostart")).count(), 1);
+
+        let (cleaned, removed) = remove_cron_autostart_lines(&updated, "wa-bot");
+        assert_eq!(removed, 1);
+        assert_eq!(cleaned, "0 * * * * echo hi\n");
+
+        assert_eq!(
+            parse_systemd_unit_from_cgroup("0::/system.slice/wa-bot.service\n"),
+            Some(("wa-bot.service".to_string(), false))
+        );
+        assert_eq!(
+            parse_systemd_unit_from_cgroup("0::/user.slice/user-1000.slice/user@1000.service/app.slice/wa-bot.service\n"),
+            Some(("wa-bot.service".to_string(), true))
+        );
     }
 }

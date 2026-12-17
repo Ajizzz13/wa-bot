@@ -198,6 +198,14 @@ fn execute_run(cfg: cli::RunConfig) -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    if !cfg.daemon_child {
+        if let Some(method) = cli::ensure_default_autostart_passive(&cfg) {
+            eprintln!(
+                "[AutoStart] Auto-start saat reboot AKTIF ({method}; pakai --no-autostart untuk menonaktifkan)."
+            );
+        }
+    }
+
     if cfg.daemon_child {
         cli::ignore_sighup();
     }
@@ -265,6 +273,12 @@ fn main() {
         }
         cli::CliAction::Logout(cfg) => {
             if let Err(e) = cli::run_logout(&cfg) {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            }
+        }
+        cli::CliAction::Autostart(cfg) => {
+            if let Err(e) = cli::run_autostart(&cfg) {
                 eprintln!("Error: {e}");
                 std::process::exit(1);
             }
