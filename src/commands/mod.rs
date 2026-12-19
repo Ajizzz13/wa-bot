@@ -633,7 +633,13 @@ impl CommandRegistry {
             if matches {
                 if let Err(e) = cmd.execute(ctx, args, &self.bot_ctx).await {
                     eprintln!("command {} failed: {e}", cmd.name());
-                    let _ = ctx.reply(format!("Terjadi kesalahan: {e}")).await;
+                    if let Err(reply_err) = ctx.reply(format!("Terjadi kesalahan: {e}")).await {
+                        eprintln!(
+                            "command {} fallback reply failed (chat={}): {reply_err}",
+                            cmd.name(),
+                            ctx.info.source.chat
+                        );
+                    }
                 }
                 return true;
             }

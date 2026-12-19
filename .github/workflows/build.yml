@@ -58,30 +58,59 @@ jobs:
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: 0
       CARGO_NET_RETRY: 10
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+      CARGO_HTTP_MULTIPLEXING: "true"
+      CARGO_REGISTRIES_CRATES_IO_PROTOCOL: sparse
       CARGO_PROFILE_RELEASE_DEBUG: 0
       CARGO_PROFILE_RELEASE_STRIP: symbols
-      RUSTC_WRAPPER: sccache
-      SCCACHE_GHA_ENABLED: "true"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
       WA_BOT_BUILD_SHA: ${{ github.sha }}
       RUSTFLAGS: "-C target-feature=+crt-static"
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install NASM & build tools
-        run: apt-get update && apt-get install -y --no-install-recommends nasm make file
+      - name: Check preinstalled Rust toolchain
+        id: rust-check
+        run: |
+          NEED_INSTALL="true"
+          if command -v rustc >/dev/null 2>&1; then
+            VER=$(rustc --version | awk '{print $2}')
+            VER_BASE="${VER%%-*}"
+            echo "Preinstalled rustc: $VER"
+            if [ "$VER" = "$VER_BASE" ] && [ "$(printf '%s\n%s\n' "1.95.0" "$VER_BASE" | sort -V | head -n1)" = "1.95.0" ]; then
+              if rustup target list --installed 2>/dev/null | grep -qx "x86_64-unknown-linux-musl"; then
+                NEED_INSTALL="false"
+              fi
+            fi
+          fi
+          echo "need_install=$NEED_INSTALL" >> "$GITHUB_OUTPUT"
 
-      - name: Install Rust nightly
-        uses: dtolnay/rust-toolchain@nightly
+      - name: Install Rust stable (if needed)
+        if: steps.rust-check.outputs.need_install == 'true'
+        uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-unknown-linux-musl
-
-      - name: Setup sccache
-        uses: mozilla-actions/sccache-action@v0.0.9
 
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
           shared-key: musl-x86_64
+
+      - name: Install missing build tools
+        run: |
+          MISSING=""
+          for tool in nasm make file; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              MISSING="$MISSING $tool"
+            fi
+          done
+          if [ -n "$MISSING" ]; then
+            apt-get update -qq
+            apt-get install -y -qq --no-install-recommends $MISSING
+            rm -rf /var/lib/apt/lists/*
+          else
+            echo "Build tools sudah tersedia (nasm, make, file)."
+          fi
 
       - name: Configure musl cross-compiler in PATH
         run: |
@@ -102,12 +131,14 @@ jobs:
             exit 1
           fi
           MUSL_BIN_DIR="$(dirname "$MUSL_GCC")"
+          JOBS="$(nproc 2>/dev/null || echo 4)"
           echo "$MUSL_BIN_DIR" >> "$GITHUB_PATH"
           echo "CC_x86_64_unknown_linux_musl=${MUSL_BIN_DIR}/${PREFIX}-gcc" >> "$GITHUB_ENV"
           echo "CXX_x86_64_unknown_linux_musl=${MUSL_BIN_DIR}/${PREFIX}-g++" >> "$GITHUB_ENV"
           echo "AR_x86_64_unknown_linux_musl=${MUSL_BIN_DIR}/${PREFIX}-ar" >> "$GITHUB_ENV"
           echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=${MUSL_BIN_DIR}/${PREFIX}-gcc" >> "$GITHUB_ENV"
-          echo "Found musl toolchain ($PREFIX) in: $MUSL_BIN_DIR"
+          echo "CMAKE_BUILD_PARALLEL_LEVEL=${JOBS}" >> "$GITHUB_ENV"
+          echo "Found musl toolchain ($PREFIX) in: $MUSL_BIN_DIR (jobs=$JOBS)"
           "${MUSL_BIN_DIR}/${PREFIX}-gcc" --version
           "${MUSL_BIN_DIR}/${PREFIX}-g++" --version
 
@@ -125,16 +156,13 @@ jobs:
           fi
 
       - name: Test
-        run: cargo test --release --target x86_64-unknown-linux-musl --bin wa-bot
-
-      - name: sccache stats
-        if: always()
-        run: sccache --show-stats
+        run: cargo test --target x86_64-unknown-linux-musl --bin wa-bot
 
       - uses: actions/upload-artifact@v4
         with:
           name: wa-bot-linux-x86_64-musl
           path: target/x86_64-unknown-linux-musl/release/wa-bot
+          compression-level: 1
           retention-days: 30
 
   publish:
