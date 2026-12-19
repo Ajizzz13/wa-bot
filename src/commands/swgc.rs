@@ -14,10 +14,8 @@ use whatsapp_rust::prelude::*;
 use whatsapp_rust::wacore::download::MediaType;
 use whatsapp_rust::NodeBuilder;
 
-use super::facebook::{resolve_facebook_video_url, FB_USER_AGENT};
 use super::group_access::normalize_group_id;
-use super::instagram::{resolve_instagram_video_url, IG_USER_AGENT};
-use super::tiktok::{resolve_tiktok_video_url, TIKTOK_USER_AGENT};
+use super::resolver::{resolve_media, USER_AGENT};
 use super::{is_group_chat, is_owner, BotContext, BoxFut, Command, CommandResult};
 
 pub struct SwGc;
@@ -465,14 +463,17 @@ fn download_url_to_temp(
     agent: &ureq::Agent,
     url: &str,
     ua: &str,
-    referer: Option<&str>,
+    headers: &[(String, String)],
 ) -> Result<std::path::PathBuf, String> {
     let seq = SW_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = std::env::temp_dir().join(format!("wabot_sw_in_{}_{seq}.mp4", std::process::id()));
 
     let mut req = agent.get(url).header("User-Agent", ua);
-    if let Some(r) = referer {
-        req = req.header("Referer", r);
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("user-agent") {
+            continue;
+        }
+        req = req.header(name.as_str(), value.as_str());
     }
     let mut resp = req
         .call()
@@ -745,38 +746,37 @@ impl Command for SwGc {
 
                 let prepared_res: Result<(PreparedStatusVideo, &'static str), String> =
                     match tokio::task::spawn_blocking(move || -> Result<_, String> {
-                        let (stream_url, ua, referer, kind_label) = match plat.as_str() {
-                            "tt" | "tiktok" => {
-                                let u = resolve_tiktok_video_url(&http, &url_owned)?;
-                                (
-                                    u,
-                                    TIKTOK_USER_AGENT,
-                                    Some("https://www.tiktok.com/"),
-                                    "TikTok Video",
-                                )
-                            }
-                            "ig" | "instagram" | "reel" | "reels" => {
-                                let u = resolve_instagram_video_url(&http, &url_owned)?;
-                                (
-                                    u,
-                                    IG_USER_AGENT,
-                                    Some("https://www.instagram.com/"),
-                                    "Instagram Video",
-                                )
-                            }
-                            "fb" | "facebook" => {
-                                let u = resolve_facebook_video_url(&http, &url_owned)?;
-                                (u, FB_USER_AGENT, None, "Facebook Video")
-                            }
-                            _ => {
-                                return Err(
-                                    "Platform tidak didukung. Gunakan `tt`, `ig`, atau `fb`."
-                                        .to_string(),
-                                )
-                            }
+                        if !matches!(
+                            plat.as_str(),
+                            "tt" | "tiktok" | "ig" | "instagram" | "reel" | "reels" | "fb" | "facebook"
+                        ) {
+                            return Err(
+                                "Platform tidak didukung. Gunakan `tt`, `ig`, atau `fb`."
+                                    .to_string(),
+                            );
+                        }
+                        let resolved = resolve_media(&http, &url_owned)?;
+                        if resolved.platform == "instagram"
+                            && (resolved.kind != "video" || resolved.items.len() != 1)
+                        {
+                            return Err(
+                                "Link Instagram ini berupa foto/slide. SW Grup hanya mendukung format video tunggal."
+                                    .to_string(),
+                            );
+                        }
+                        let item = resolved
+                            .items
+                            .iter()
+                            .find(|item| item.is_video())
+                            .cloned()
+                            .ok_or_else(|| "Media video tidak ditemukan pada link tersebut.".to_string())?;
+                        let kind_label = match resolved.platform.as_str() {
+                            "tiktok" => "TikTok Video",
+                            "instagram" => "Instagram Video",
+                            "facebook" => "Facebook Video",
+                            _ => "Video",
                         };
-
-                        let tmp_in = download_url_to_temp(&http, &stream_url, ua, referer)?;
+                        let tmp_in = download_url_to_temp(&http, &item.url, USER_AGENT, &item.headers)?;
                         let prepared = prepare_status_video(tmp_in)?;
                         Ok((prepared, kind_label))
                     })

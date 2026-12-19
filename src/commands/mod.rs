@@ -28,6 +28,7 @@ pub mod ytmp3;
 pub mod owner;
 pub mod online;
 pub mod rvo;
+pub mod resolver;
 
 pub type CommandResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -676,7 +677,7 @@ pub async fn stream_download_and_upload(
     agent: ureq::Agent,
     url: String,
     user_agent: &'static str,
-    referer: Option<&'static str>,
+    headers: Vec<(String, String)>,
     max_bytes: u64,
     media_type: whatsapp_rust::wacore::download::MediaType,
 ) -> Result<whatsapp_rust::upload::UploadResponse, String> {
@@ -684,8 +685,11 @@ pub async fn stream_download_and_upload(
         use std::io::{BufWriter, Read, Write};
 
         let mut req = agent.get(&url).header("User-Agent", user_agent);
-        if let Some(r) = referer {
-            req = req.header("Referer", r);
+        for (name, value) in &headers {
+            if name.eq_ignore_ascii_case("user-agent") {
+                continue;
+            }
+            req = req.header(name.as_str(), value.as_str());
         }
         let mut resp = req
             .call()

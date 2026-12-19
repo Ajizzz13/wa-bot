@@ -1,23 +1,17 @@
 use std::io::Cursor;
-use std::sync::LazyLock;
 
-use regex::Regex;
-use serde_json::Value;
 use whatsapp_rust::bot::MessageContext;
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::upload::UploadResponse;
 use whatsapp_rust::wacore::download::MediaType;
 
+use super::resolver::{resolve_media, USER_AGENT};
 use super::{BotContext, BoxFut, Command, CommandResult};
 
 pub struct Instagram;
 
-const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36";
-const CRAWLER_UA: &str = "facebookexternalhit/1.1";
-const MAX_HTML_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_VIDEO_BYTES: u64 = 60 * 1024 * 1024; // 60 MB batas WhatsApp
 const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024; // 20 MB batas gambar
-const MAX_CAROUSEL_ITEMS: usize = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IgMediaKind {
@@ -25,10 +19,11 @@ enum IgMediaKind {
     Image,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 struct IgMediaItem {
     kind: IgMediaKind,
     url: String,
+    headers: Vec<(String, String)>,
     slide_number: Option<usize>,
 }
 
@@ -37,7 +32,6 @@ struct ExtractedIgPost {
     author: Option<String>,
     caption: Option<String>,
     items: Vec<IgMediaItem>,
-    total_slides: usize,
 }
 
 struct UploadedIgItem {
@@ -45,387 +39,6 @@ struct UploadedIgItem {
     mimetype: &'static str,
     slide_number: Option<usize>,
     upload: UploadResponse,
-}
-
-fn extract_shortcode(url: &str) -> Option<&str> {
-    let patterns = ["/reel/", "/reels/", "/p/", "/tv/"];
-    for p in patterns {
-        if let Some(pos) = url.find(p) {
-            let rest = &url[pos + p.len()..];
-            let code = rest.split('?').next().unwrap_or(rest);
-            let code = code.split('&').next().unwrap_or(code);
-            let code = code.split('#').next().unwrap_or(code);
-            let code = code.trim_matches('/');
-            if !code.is_empty() {
-                return Some(code);
-            }
-        }
-    }
-    None
-}
-
-fn id_to_pk(shortcode: &str) -> Option<u64> {
-    let table = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let code = if shortcode.len() > 28 {
-        &shortcode[..shortcode.len() - 28]
-    } else {
-        shortcode
-    };
-    let mut pk: u64 = 0;
-    for &b in code.as_bytes() {
-        let idx = table.iter().position(|&c| c == b)? as u64;
-        pk = pk.checked_mul(64)?.checked_add(idx)?;
-    }
-    Some(pk)
-}
-
-fn html_unescape_url(raw: &str) -> String {
-    raw.replace("&amp;", "&")
-        .replace(r"\/", "/")
-        .replace(r"\u0026", "&")
-}
-
-fn extract_single_item(obj: &Value, slide_number: Option<usize>) -> Option<IgMediaItem> {
-    if let Some(versions) = obj.get("video_versions").and_then(|v| v.as_array()) {
-        if let Some(url) = versions
-            .first()
-            .and_then(|v| v.get("url"))
-            .and_then(|u| u.as_str())
-            .filter(|s| !s.is_empty())
-        {
-            return Some(IgMediaItem {
-                kind: IgMediaKind::Video,
-                url: url.to_string(),
-                slide_number,
-            });
-        }
-    }
-
-    if let Some(url) = obj
-        .get("video_url")
-        .and_then(|u| u.as_str())
-        .filter(|s| !s.is_empty())
-    {
-        return Some(IgMediaItem {
-            kind: IgMediaKind::Video,
-            url: url.to_string(),
-            slide_number,
-        });
-    }
-
-    if let Some(candidates) = obj
-        .get("image_versions2")
-        .and_then(|iv| iv.get("candidates"))
-        .and_then(|c| c.as_array())
-    {
-        if let Some(url) = candidates
-            .first()
-            .and_then(|c| c.get("url"))
-            .and_then(|u| u.as_str())
-            .filter(|s| !s.is_empty())
-        {
-            return Some(IgMediaItem {
-                kind: IgMediaKind::Image,
-                url: url.to_string(),
-                slide_number,
-            });
-        }
-    }
-
-    if let Some(url) = obj
-        .get("display_url")
-        .and_then(|u| u.as_str())
-        .filter(|s| !s.is_empty())
-    {
-        return Some(IgMediaItem {
-            kind: IgMediaKind::Image,
-            url: url.to_string(),
-            slide_number,
-        });
-    }
-
-    None
-}
-
-fn parse_media_object(obj: &Value) -> Option<ExtractedIgPost> {
-    let author = obj
-        .get("user")
-        .or_else(|| obj.get("owner"))
-        .and_then(|u| u.get("username"))
-        .and_then(|s| s.as_str())
-        .map(|s| s.to_string());
-
-    let caption = obj
-        .get("caption")
-        .and_then(|c| c.get("text"))
-        .and_then(|s| s.as_str())
-        .or_else(|| {
-            obj.get("edge_media_to_caption")
-                .and_then(|e| e.get("edges"))
-                .and_then(|a| a.as_array())
-                .and_then(|a| a.first())
-                .and_then(|n| n.get("node"))
-                .and_then(|n| n.get("text"))
-                .and_then(|s| s.as_str())
-        })
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-
-    // Selalu ambil semua slide carousel (maks. MAX_CAROUSEL_ITEMS) agar bisa dikirim sebagai carousel
-    if let Some(carousel) = obj.get("carousel_media").and_then(|v| v.as_array()) {
-        if !carousel.is_empty() {
-            let total = carousel.len();
-            let mut items = Vec::new();
-            for (i, slide) in carousel.iter().take(MAX_CAROUSEL_ITEMS).enumerate() {
-                if let Some(item) = extract_single_item(slide, Some(i + 1)) {
-                    items.push(item);
-                }
-            }
-            if !items.is_empty() {
-                return Some(ExtractedIgPost {
-                    author,
-                    caption,
-                    items,
-                    total_slides: total,
-                });
-            }
-        }
-    }
-
-    if let Some(edges) = obj
-        .get("edge_sidecar_to_children")
-        .and_then(|s| s.get("edges"))
-        .and_then(|e| e.as_array())
-    {
-        if !edges.is_empty() {
-            let total = edges.len();
-            let mut items = Vec::new();
-            for (i, edge) in edges.iter().take(MAX_CAROUSEL_ITEMS).enumerate() {
-                if let Some(node) = edge.get("node") {
-                    if let Some(item) = extract_single_item(node, Some(i + 1)) {
-                        items.push(item);
-                    }
-                }
-            }
-            if !items.is_empty() {
-                return Some(ExtractedIgPost {
-                    author,
-                    caption,
-                    items,
-                    total_slides: total,
-                });
-            }
-        }
-    }
-
-    let single = extract_single_item(obj, None)?;
-    Some(ExtractedIgPost {
-        author,
-        caption,
-        items: vec![single],
-        total_slides: 1,
-    })
-}
-
-fn find_media_in_json<'a>(val: &'a Value, shortcode: &str) -> Option<&'a Value> {
-    match val {
-        Value::Object(map) => {
-            let code_matches = map
-                .get("code")
-                .or_else(|| map.get("shortcode"))
-                .and_then(|v| v.as_str())
-                == Some(shortcode);
-
-            if code_matches
-                && (map.contains_key("carousel_media")
-                    || map.contains_key("video_versions")
-                    || map.contains_key("image_versions2")
-                    || map.contains_key("edge_sidecar_to_children")
-                    || map.contains_key("video_url")
-                    || map.contains_key("display_url"))
-            {
-                return Some(val);
-            }
-
-            for v in map.values() {
-                if let Some(found) = find_media_in_json(v, shortcode) {
-                    return Some(found);
-                }
-            }
-            None
-        }
-        Value::Array(arr) => {
-            for v in arr {
-                if let Some(found) = find_media_in_json(v, shortcode) {
-                    return Some(found);
-                }
-            }
-            None
-        }
-        _ => None,
-    }
-}
-
-fn extract_media_from_html(html: &str, shortcode: &str) -> Option<ExtractedIgPost> {
-    let mut cursor = html;
-    let marker = r#"<script type="application/json""#;
-
-    while let Some(start) = cursor.find(marker) {
-        let after_marker = &cursor[start + marker.len()..];
-        let Some(tag_end) = after_marker.find('>') else {
-            break;
-        };
-        let body_start = &after_marker[tag_end + 1..];
-        let Some(close_pos) = body_start.find("</script>") else {
-            break;
-        };
-        let json_str = &body_start[..close_pos];
-        cursor = &body_start[close_pos + "</script>".len()..];
-
-        if !json_str.contains(shortcode) {
-            continue;
-        }
-        if !json_str.contains("carousel_media")
-            && !json_str.contains("video_versions")
-            && !json_str.contains("image_versions2")
-            && !json_str.contains("edge_sidecar_to_children")
-            && !json_str.contains("video_url")
-            && !json_str.contains("display_url")
-        {
-            continue;
-        }
-
-        if let Ok(parsed) = serde_json::from_str::<Value>(json_str) {
-            if let Some(media_obj) = find_media_in_json(&parsed, shortcode) {
-                if let Some(post) = parse_media_object(media_obj) {
-                    return Some(post);
-                }
-            }
-        }
-    }
-
-    None
-}
-
-fn try_extract_from_web_html(
-    agent: &ureq::Agent,
-    original_url: &str,
-    shortcode: &str,
-) -> Option<ExtractedIgPost> {
-    let kind_path = if original_url.contains("/reel/") || original_url.contains("/reels/") {
-        "reel"
-    } else {
-        "p"
-    };
-    let page_url = format!("https://www.instagram.com/{kind_path}/{shortcode}/");
-
-    let mut resp = agent
-        .get(&page_url)
-        .header("User-Agent", USER_AGENT)
-        .header(
-            "Accept",
-            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        )
-        .header("Accept-Language", "en-US,en;q=0.9")
-        .header("Sec-Fetch-Mode", "navigate")
-        .call()
-        .ok()?;
-
-    let html = resp
-        .body_mut()
-        .with_config()
-        .limit(MAX_HTML_BYTES)
-        .read_to_string()
-        .ok()?;
-
-    extract_media_from_html(&html, shortcode)
-}
-
-fn try_native_info_api(agent: &ureq::Agent, pk: u64) -> Option<ExtractedIgPost> {
-    let url = format!("https://i.instagram.com/api/v1/media/{pk}/info/");
-    let mut resp = agent
-        .get(&url)
-        .header("User-Agent", USER_AGENT)
-        .header("X-IG-App-ID", "936619743392459")
-        .header("Accept", "*/*")
-        .call()
-        .ok()?;
-
-    let buf = resp
-        .body_mut()
-        .with_config()
-        .limit(2 * 1024 * 1024)
-        .read_to_string()
-        .ok()?;
-    let val: Value = serde_json::from_str(&buf).ok()?;
-    let first = val.get("items")?.as_array()?.first()?;
-    parse_media_object(first)
-}
-
-static IG_OG_VIDEO_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"property="og:video(?::secure_url)?"\s+content="([^"]+)""#).expect("valid regex")
-});
-static IG_OG_IMAGE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"property="og:image"\s+content="([^"]+)""#).expect("valid regex")
-});
-
-fn extract_og_meta(html: &str) -> Option<ExtractedIgPost> {
-    if let Some(caps) = IG_OG_VIDEO_RE.captures(html) {
-        if let Some(m) = caps.get(1) {
-            let url = html_unescape_url(m.as_str());
-            if url.starts_with("http") {
-                return Some(ExtractedIgPost {
-                    author: None,
-                    caption: None,
-                    items: vec![IgMediaItem {
-                        kind: IgMediaKind::Video,
-                        url,
-                        slide_number: None,
-                    }],
-                    total_slides: 1,
-                });
-            }
-        }
-    }
-
-    if let Some(caps) = IG_OG_IMAGE_RE.captures(html) {
-        if let Some(m) = caps.get(1) {
-            let url = html_unescape_url(m.as_str());
-            if url.starts_with("http") {
-                return Some(ExtractedIgPost {
-                    author: None,
-                    caption: None,
-                    items: vec![IgMediaItem {
-                        kind: IgMediaKind::Image,
-                        url,
-                        slide_number: None,
-                    }],
-                    total_slides: 1,
-                });
-            }
-        }
-    }
-
-    None
-}
-
-fn try_extract_from_og_meta(agent: &ureq::Agent, shortcode: &str) -> Option<ExtractedIgPost> {
-    let url = format!("https://www.instagram.com/p/{shortcode}/");
-    let mut resp = agent
-        .get(&url)
-        .header("User-Agent", CRAWLER_UA)
-        .header("Accept", "text/html,application/xhtml+xml")
-        .call()
-        .ok()?;
-
-    let html = resp
-        .body_mut()
-        .with_config()
-        .limit(MAX_HTML_BYTES)
-        .read_to_string()
-        .ok()?;
-
-    extract_og_meta(&html)
 }
 
 /// Pastikan byte gambar berformat JPEG/PNG agar kompatibel dengan ImageMessage WhatsApp.
@@ -468,7 +81,11 @@ fn build_caption(post: &ExtractedIgPost) -> String {
     header
 }
 
-fn build_image_proto(upload: UploadResponse, mimetype: &'static str, caption: Option<String>) -> wa::message::ImageMessage {
+fn build_image_proto(
+    upload: UploadResponse,
+    mimetype: &'static str,
+    caption: Option<String>,
+) -> wa::message::ImageMessage {
     let mut img_msg = wa::message::ImageMessage::default();
     img_msg.url = Some(upload.url);
     img_msg.direct_path = Some(upload.direct_path);
@@ -482,7 +99,11 @@ fn build_image_proto(upload: UploadResponse, mimetype: &'static str, caption: Op
     img_msg
 }
 
-fn build_video_proto(upload: UploadResponse, mimetype: &'static str, caption: Option<String>) -> wa::message::VideoMessage {
+fn build_video_proto(
+    upload: UploadResponse,
+    mimetype: &'static str,
+    caption: Option<String>,
+) -> wa::message::VideoMessage {
     let mut video = wa::message::VideoMessage::default();
     video.url = Some(upload.url);
     video.direct_path = Some(upload.direct_path);
@@ -526,7 +147,8 @@ fn build_carousel_message(
         let mut body = wa::message::interactive_message::Body::default();
         body.text = Some(format!("Slide {slide_num}/{total}"));
 
-        let mut btn = wa::message::interactive_message::native_flow_message::NativeFlowButton::default();
+        let mut btn =
+            wa::message::interactive_message::native_flow_message::NativeFlowButton::default();
         btn.name = Some("cta_url".to_string());
         btn.button_params_json = Some(cta_params.clone());
 
@@ -543,7 +165,9 @@ fn build_carousel_message(
             card.footer = MessageField::some(footer);
         }
         card.interactive_message = Some(
-            wa::message::interactive_message::InteractiveMessage::NativeFlowMessage(Box::new(native_flow)),
+            wa::message::interactive_message::InteractiveMessage::NativeFlowMessage(Box::new(
+                native_flow,
+            )),
         );
 
         cards.push(card);
@@ -571,26 +195,6 @@ fn build_carousel_message(
 
 pub const IG_USER_AGENT: &str = USER_AGENT;
 
-/// Resolve URL stream video Instagram saja (menolak foto tunggal dan carousel foto).
-pub fn resolve_instagram_video_url(agent: &ureq::Agent, url: &str) -> Result<String, String> {
-    let shortcode = extract_shortcode(url)
-        .ok_or_else(|| "Format link Instagram tidak dikenali.".to_string())?;
-
-    let post = try_extract_from_web_html(agent, url, shortcode)
-        .or_else(|| id_to_pk(shortcode).and_then(|pk| try_native_info_api(agent, pk)))
-        .or_else(|| try_extract_from_og_meta(agent, shortcode))
-        .ok_or_else(|| "Gagal mengekstrak media Instagram. Pastikan post bersifat publik.".to_string())?;
-
-    if post.items.len() != 1 || post.items[0].kind != IgMediaKind::Video {
-        return Err(
-            "Link Instagram ini berupa foto/slide. SW Grup hanya mendukung format video tunggal."
-                .to_string(),
-        );
-    }
-
-    Ok(post.items[0].url.clone())
-}
-
 impl Command for Instagram {
     fn name(&self) -> &'static str {
         "ig"
@@ -617,14 +221,6 @@ impl Command for Instagram {
                 return Ok(());
             }
 
-            let shortcode = match extract_shortcode(url) {
-                Some(code) => code,
-                None => {
-                    ctx.reply_quoting("Format link Instagram tidak dikenali. Gunakan link post atau reel.").await?;
-                    return Ok(());
-                }
-            };
-
             let _ = ctx.react("⏳").await;
             let _media_permit = bot
                 .media_permits
@@ -636,23 +232,58 @@ impl Command for Instagram {
 
             let agent = bot.http.clone();
             let url_owned = url.to_string();
-            let sc_owned = shortcode.to_string();
-            let post = tokio::task::spawn_blocking(move || {
-                try_extract_from_web_html(&agent, &url_owned, &sc_owned)
-                    .or_else(|| id_to_pk(&sc_owned).and_then(|pk| try_native_info_api(&agent, pk)))
-                    .or_else(|| try_extract_from_og_meta(&agent, &sc_owned))
+            let resolved = match tokio::task::spawn_blocking(move || {
+                resolve_media(&agent, &url_owned)
             })
             .await
-            .ok()
-            .flatten();
-
-            let post = match post {
-                Some(p) if !p.items.is_empty() => p,
-                _ => {
-                    ctx.reply_quoting("Gagal mengekstrak media Instagram. Pastikan post bersifat publik.").await?;
+            {
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => {
+                    ctx.reply_quoting(format!("Gagal mengekstrak media Instagram: {e}"))
+                        .await?;
+                    return Ok(());
+                }
+                Err(e) => {
+                    ctx.reply_quoting(format!("Gagal memproses media Instagram: {e}"))
+                        .await?;
                     return Ok(());
                 }
             };
+
+            let total_items = resolved.items.len();
+            let items: Vec<IgMediaItem> = resolved
+                .items
+                .iter()
+                .enumerate()
+                .map(|(idx, item)| IgMediaItem {
+                    kind: if item.is_video() {
+                        IgMediaKind::Video
+                    } else {
+                        IgMediaKind::Image
+                    },
+                    url: item.url.clone(),
+                    headers: item.headers.clone(),
+                    slide_number: if total_items > 1 { Some(idx + 1) } else { None },
+                })
+                .collect();
+
+            let post = ExtractedIgPost {
+                author: resolved.author_username.clone(),
+                caption: if resolved.title.trim().is_empty() || resolved.title == "Instagram" {
+                    None
+                } else {
+                    Some(resolved.title.clone())
+                },
+                items,
+            };
+
+            if post.items.is_empty() {
+                ctx.reply_quoting(
+                    "Gagal mengekstrak media Instagram. Pastikan post bersifat publik.",
+                )
+                .await?;
+                return Ok(());
+            }
             crate::media_memory_checkpoint("ig extracted");
 
             // Paralelkan unduh + konversi + upload hingga 4 slide sekaligus (hemat waktu 3-4x)
@@ -665,14 +296,20 @@ impl Command for Instagram {
                 let agent = bot.http.clone();
                 join_set.spawn(async move {
                     let _permit = sem.acquire_owned().await.ok()?;
-                    match item.kind {
+                    let IgMediaItem {
+                        kind,
+                        url,
+                        headers,
+                        slide_number,
+                    } = item;
+                    match kind {
                         IgMediaKind::Video => {
                             let upload = super::stream_download_and_upload(
                                 &client,
                                 agent,
-                                item.url,
+                                url,
                                 USER_AGENT,
-                                Some("https://www.instagram.com/"),
+                                headers,
                                 MAX_VIDEO_BYTES,
                                 MediaType::Video,
                             )
@@ -683,19 +320,21 @@ impl Command for Instagram {
                                 UploadedIgItem {
                                     kind: IgMediaKind::Video,
                                     mimetype: "video/mp4",
-                                    slide_number: item.slide_number,
+                                    slide_number,
                                     upload,
                                 },
                             ))
                         }
                         IgMediaKind::Image => {
                             let (img_bytes, mime) = tokio::task::spawn_blocking(move || {
-                                let mut resp = agent
-                                    .get(&item.url)
-                                    .header("User-Agent", USER_AGENT)
-                                    .header("Referer", "https://www.instagram.com/")
-                                    .call()
-                                    .ok()?;
+                                let mut req = agent.get(&url).header("User-Agent", USER_AGENT);
+                                for (name, value) in &headers {
+                                    if name.eq_ignore_ascii_case("user-agent") {
+                                        continue;
+                                    }
+                                    req = req.header(name.as_str(), value.as_str());
+                                }
+                                let mut resp = req.call().ok()?;
                                 let raw = resp
                                     .body_mut()
                                     .with_config()
@@ -719,7 +358,7 @@ impl Command for Instagram {
                                 UploadedIgItem {
                                     kind: IgMediaKind::Image,
                                     mimetype: mime,
-                                    slide_number: item.slide_number,
+                                    slide_number,
                                     upload,
                                 },
                             ))
@@ -728,7 +367,8 @@ impl Command for Instagram {
                 });
             }
 
-            let mut indexed_items: Vec<(usize, UploadedIgItem)> = Vec::with_capacity(post.items.len());
+            let mut indexed_items: Vec<(usize, UploadedIgItem)> =
+                Vec::with_capacity(post.items.len());
             while let Some(res) = join_set.join_next().await {
                 if let Ok(Some(pair)) = res {
                     indexed_items.push(pair);
@@ -739,7 +379,8 @@ impl Command for Instagram {
                 indexed_items.into_iter().map(|(_, item)| item).collect();
 
             if uploaded_items.is_empty() {
-                ctx.reply_quoting("Gagal mengunduh media Instagram.").await?;
+                ctx.reply_quoting("Gagal mengunduh media Instagram.")
+                    .await?;
                 return Ok(());
             }
 
@@ -765,7 +406,7 @@ impl Command for Instagram {
                 }
                 ctx.send_message(msg).await?;
             } else {
-                let canonical_url = format!("https://www.instagram.com/p/{shortcode}/");
+                let canonical_url = format!("https://www.instagram.com/p/{}/", resolved.id);
                 let carousel_msg = build_carousel_message(&post, uploaded_items, &canonical_url);
                 ctx.send_message(carousel_msg).await?;
             }
@@ -773,50 +414,5 @@ impl Command for Instagram {
             let _ = ctx.react("✅").await;
             Ok(())
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_shortcode() {
-        let url = "https://www.instagram.com/p/DX_oaW5D1WR/?img_index=4&cnvx=MTJvdDhkaWhqdHV1Yw==";
-        assert_eq!(extract_shortcode(url), Some("DX_oaW5D1WR"));
-
-        let reel = "https://www.instagram.com/reel/C8abc123XYZ/?igsh=foo";
-        assert_eq!(extract_shortcode(reel), Some("C8abc123XYZ"));
-    }
-
-    #[test]
-    fn extracts_all_carousel_slides_from_web_html() {
-        let html = r#"<html><body><script type="application/json" data-sjs>{"data":{"xig_polaris_media":{"code":"DX_oaW5D1WR","user":{"username":"rizz0xv"},"caption":{"text":"sunset"},"carousel_media":[{"image_versions2":{"candidates":[{"url":"https://cdn.example/1.webp"}]}},{"image_versions2":{"candidates":[{"url":"https://cdn.example/2.webp"}]}},{"image_versions2":{"candidates":[{"url":"https://cdn.example/3.webp"}]}},{"image_versions2":{"candidates":[{"url":"https://cdn.example/4.webp"}]}}]}}}</script></body></html>"#;
-
-        let all = extract_media_from_html(html, "DX_oaW5D1WR").expect("all slides");
-        assert_eq!(all.author.as_deref(), Some("rizz0xv"));
-        assert_eq!(all.caption.as_deref(), Some("sunset"));
-        assert_eq!(all.total_slides, 4);
-        assert_eq!(all.items.len(), 4);
-        assert_eq!(all.items[0].url, "https://cdn.example/1.webp");
-        assert_eq!(all.items[3].url, "https://cdn.example/4.webp");
-    }
-
-    #[test]
-    fn extracts_reel_video_from_web_html() {
-        let html = r#"<script type="application/json">{"media":{"code":"REEL123","user":{"username":"demo"},"video_versions":[{"url":"https://cdn.example/reel.mp4"}]}}</script>"#;
-        let post = extract_media_from_html(html, "REEL123").expect("reel");
-        assert_eq!(post.items.len(), 1);
-        assert_eq!(post.items[0].kind, IgMediaKind::Video);
-        assert_eq!(post.items[0].url, "https://cdn.example/reel.mp4");
-    }
-
-    #[test]
-    fn extracts_og_meta_fallback() {
-        let html = r#"<meta property="og:image" content="https://scontent.example/p.jpg?a=1&amp;b=2" />"#;
-        let post = extract_og_meta(html).expect("og image");
-        assert_eq!(post.items.len(), 1);
-        assert_eq!(post.items[0].kind, IgMediaKind::Image);
-        assert_eq!(post.items[0].url, "https://scontent.example/p.jpg?a=1&b=2");
     }
 }

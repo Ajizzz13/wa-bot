@@ -323,7 +323,7 @@ impl Command for Youtube {
                 bot.http.clone(),
                 resolved.url,
                 resolved.user_agent,
-                None,
+                Vec::new(),
                 MAX_VIDEO_BYTES,
                 MediaType::Video,
             )
