@@ -314,10 +314,28 @@ fn main() {
     }
 }
 
+fn init_tracing_if_enabled() {
+    let Ok(filter_val) = std::env::var("RUST_LOG") else {
+        return;
+    };
+    if filter_val.trim().is_empty() {
+        return;
+    }
+    if let Ok(filter) = tracing_subscriber::EnvFilter::try_from_default_env() {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_target(true)
+            .with_ansi(false)
+            .with_writer(std::io::stderr)
+            .try_init();
+    }
+}
+
 async fn run_bot_async(
     cfg: cli::RunConfig,
     term_watcher: Option<cli::TerminalWatcher>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    init_tracing_if_enabled();
     let db = cfg.db_path;
     eprintln!("data dir  : {}", cfg.data_dir.display());
     eprintln!("session db: {}", db.display());

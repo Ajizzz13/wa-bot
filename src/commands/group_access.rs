@@ -47,10 +47,11 @@ pub fn normalize_group_id(raw: &str) -> Option<String> {
     if clean.is_empty() {
         return None;
     }
-    if clean.ends_with("@g.us") {
-        let prefix = clean.trim_end_matches("@g.us");
+    let lower = clean.to_ascii_lowercase();
+    if let Some(prefix_raw) = lower.strip_suffix("@g.us") {
+        let prefix = prefix_raw.split(':').next().unwrap_or(prefix_raw);
         if !prefix.is_empty() && prefix.chars().all(|c| c.is_ascii_digit() || c == '-') {
-            return Some(clean.to_string());
+            return Some(format!("{prefix}@g.us"));
         }
         return None;
     }
@@ -354,7 +355,8 @@ impl Command for GroupAccess {
                          • `/gc list` — Semua grup diikuti bot\n\
                          • `/gc list allow` — Daftar allow\n\
                          • `/gc list block` — Daftar block\n\
-                         • `/gc id` — Salin ID grup ini"
+                         • `/gc id` — Salin ID grup ini\n\n\
+                         _Catatan: Owner tetap melewati filter grup._"
                     );
                     ctx.reply_quoting(text).await?;
                 }
@@ -377,6 +379,10 @@ mod tests {
         );
         assert_eq!(
             normalize_group_id("120363123456789012@g.us"),
+            Some("120363123456789012@g.us".to_string())
+        );
+        assert_eq!(
+            normalize_group_id("120363123456789012:0@G.US"),
             Some("120363123456789012@g.us".to_string())
         );
         assert_eq!(normalize_group_id("invalid"), None);

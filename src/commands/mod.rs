@@ -108,14 +108,26 @@ fn load_settings() -> BotSettings {
                     })
                     .unwrap_or_default()
             };
+            let parse_group_list = |key: &str| -> Vec<String> {
+                let mut out: Vec<String> = Vec::new();
+                if let Some(arr) = val.get(key).and_then(|v| v.as_array()) {
+                    for item in arr.iter().filter_map(|x| x.as_str()) {
+                        let norm = normalize_group_key(item);
+                        if !norm.is_empty() && !out.contains(&norm) {
+                            out.push(norm);
+                        }
+                    }
+                }
+                out
+            };
             st.owners = parse_list("owners");
             st.group_mode = val
                 .get("group_mode")
                 .and_then(|v| v.as_str())
                 .map(group_access::GroupMode::from_str_lossy)
                 .unwrap_or(group_access::GroupMode::All);
-            st.group_whitelist = parse_list("group_whitelist");
-            st.group_blacklist = parse_list("group_blacklist");
+            st.group_whitelist = parse_group_list("group_whitelist");
+            st.group_blacklist = parse_group_list("group_blacklist");
             st.webhook_secret = val
                 .get("webhook_secret")
                 .and_then(|v| v.as_str())
@@ -292,9 +304,14 @@ impl BotContext {
     }
 
     pub fn allow_groups(&self, ids: &[String]) -> usize {
+        let normalized: Vec<String> = ids
+            .iter()
+            .map(|id| normalize_group_key(id))
+            .filter(|id| !id.is_empty())
+            .collect();
         let mut added = 0;
         if let Ok(mut wl) = self.group_whitelist.write() {
-            for id in ids {
+            for id in &normalized {
                 if !wl.contains(id) {
                     wl.push(id.clone());
                     added += 1;
@@ -302,17 +319,22 @@ impl BotContext {
             }
         }
         if let Ok(mut bl) = self.group_blacklist.write() {
-            bl.retain(|x| !ids.contains(x));
+            bl.retain(|x| !normalized.contains(x));
         }
         self.persist_settings();
         added
     }
 
     pub fn unallow_groups(&self, ids: &[String]) -> usize {
+        let normalized: Vec<String> = ids
+            .iter()
+            .map(|id| normalize_group_key(id))
+            .filter(|id| !id.is_empty())
+            .collect();
         let mut removed = 0;
         if let Ok(mut wl) = self.group_whitelist.write() {
             let before = wl.len();
-            wl.retain(|x| !ids.contains(x));
+            wl.retain(|x| !normalized.contains(x));
             removed = before.saturating_sub(wl.len());
         }
         self.persist_settings();
@@ -320,9 +342,14 @@ impl BotContext {
     }
 
     pub fn block_groups(&self, ids: &[String]) -> usize {
+        let normalized: Vec<String> = ids
+            .iter()
+            .map(|id| normalize_group_key(id))
+            .filter(|id| !id.is_empty())
+            .collect();
         let mut added = 0;
         if let Ok(mut bl) = self.group_blacklist.write() {
-            for id in ids {
+            for id in &normalized {
                 if !bl.contains(id) {
                     bl.push(id.clone());
                     added += 1;
@@ -330,17 +357,22 @@ impl BotContext {
             }
         }
         if let Ok(mut wl) = self.group_whitelist.write() {
-            wl.retain(|x| !ids.contains(x));
+            wl.retain(|x| !normalized.contains(x));
         }
         self.persist_settings();
         added
     }
 
     pub fn unblock_groups(&self, ids: &[String]) -> usize {
+        let normalized: Vec<String> = ids
+            .iter()
+            .map(|id| normalize_group_key(id))
+            .filter(|id| !id.is_empty())
+            .collect();
         let mut removed = 0;
         if let Ok(mut bl) = self.group_blacklist.write() {
             let before = bl.len();
-            bl.retain(|x| !ids.contains(x));
+            bl.retain(|x| !normalized.contains(x));
             removed = before.saturating_sub(bl.len());
         }
         self.persist_settings();
@@ -348,17 +380,18 @@ impl BotContext {
     }
 
     pub fn is_group_allowed(&self, chat_jid: &str) -> bool {
+        let target = normalize_group_key(chat_jid);
         match self.get_group_mode() {
             group_access::GroupMode::All => true,
             group_access::GroupMode::Whitelist => self
                 .group_whitelist
                 .read()
-                .map(|wl| wl.iter().any(|g| g == chat_jid))
+                .map(|wl| wl.iter().any(|g| g == &target))
                 .unwrap_or(false),
             group_access::GroupMode::Blacklist => self
                 .group_blacklist
                 .read()
-                .map(|bl| !bl.iter().any(|g| g == chat_jid))
+                .map(|bl| !bl.iter().any(|g| g == &target))
                 .unwrap_or(true),
         }
     }
@@ -375,8 +408,16 @@ impl BotContext {
         self.last_view_once.read().ok()?.get(chat).cloned()
     }
 }
+fn normalize_group_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(norm) = group_access::normalize_group_id(trimmed) {
+        return norm;
+    }
+    trimmed.to_ascii_lowercase()
+}
+
 pub fn is_group_chat(chat: &whatsapp_rust::Jid) -> bool {
-    chat.server == whatsapp_rust::Server::Group || chat.to_string().ends_with("@g.us")
+    chat.server == whatsapp_rust::Server::Group || chat.to_string().to_ascii_lowercase().ends_with("@g.us")
 }
 
 pub async fn is_owner(ctx: &MessageContext, bot: &BotContext) -> bool {
@@ -632,13 +673,22 @@ impl CommandRegistry {
 
             if matches {
                 if let Err(e) = cmd.execute(ctx, args, &self.bot_ctx).await {
-                    eprintln!("command {} failed: {e}", cmd.name());
-                    if let Err(reply_err) = ctx.reply(format!("Terjadi kesalahan: {e}")).await {
+                    let err_text = e.to_string();
+                    eprintln!("command {} failed: {err_text}", cmd.name());
+                    let is_group_bad_req =
+                        is_group && err_text.contains("code=400") && err_text.contains("bad-request");
+                    if let Err(reply_err) = ctx.reply(format!("Terjadi kesalahan: {err_text}")).await {
                         eprintln!(
                             "command {} fallback reply failed (chat={}): {reply_err}",
                             cmd.name(),
                             ctx.info.source.chat
                         );
+                        if is_group_bad_req {
+                            eprintln!(
+                                "[Diag] Server WhatsApp menolak IQ kirim grup ({}). Jalankan dengan RUST_LOG=whatsapp_rust=debug,wacore=debug untuk melihat stanza yang gagal, atau perbarui rev whatsapp-rust di Cargo.toml.",
+                                ctx.info.source.chat
+                            );
+                        }
                     }
                 }
                 return true;
