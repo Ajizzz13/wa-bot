@@ -115,14 +115,32 @@ async fn log_inbound_message(ctx: &whatsapp_rust::bot::MessageContext, text: &st
         .map(|entry| entry.phone_number.as_ref())
         .unwrap_or_else(|| sender.user_base());
 
-    let is_group = commands::is_group_chat(&ctx.info.source.chat);
+    let chat = &ctx.info.source.chat;
+    let is_status = commands::is_status_broadcast(chat);
+    let is_broadcast = !is_status && commands::is_broadcast_chat(chat);
+    let is_channel = commands::is_newsletter_chat(chat);
+    let is_group = commands::is_group_chat(chat);
     let mem = bot_memory_stat();
 
     eprintln!();
-    if is_group {
+    if is_status {
+        eprintln!("┏━━━ [ 📸 STATUS / SW ] ━━━");
+        eprintln!("┃ 👤 Pengirim : {push_name} ({phone})");
+        eprintln!("┃ 📊 Metrik   : Status (SW) • {mem}");
+    } else if is_broadcast {
+        eprintln!("┏━━━ [ 📢 BROADCAST ] ━━━");
+        eprintln!("┃ 👤 Pengirim : {push_name} ({phone})");
+        eprintln!("┃ 🏷️ List     : {chat}");
+        eprintln!("┃ 📊 Metrik   : Broadcast • {mem}");
+    } else if is_channel {
+        eprintln!("┏━━━ [ 📰 CHANNEL ] ━━━");
+        eprintln!("┃ 👤 Pengirim : {push_name} ({phone})");
+        eprintln!("┃ 🏷️ Channel  : {chat}");
+        eprintln!("┃ 📊 Metrik   : Channel • {mem}");
+    } else if is_group {
         eprintln!("┏━━━ [ 👥 GROUP INBOUND ] ━━━");
         eprintln!("┃ 👤 Pengirim : {push_name} ({phone})");
-        eprintln!("┃ 🏷️ Grup     : {}", ctx.info.source.chat);
+        eprintln!("┃ 🏷️ Grup     : {chat}");
         eprintln!("┃ 📊 Metrik   : Group Chat • {mem}");
     } else {
         eprintln!("┏━━━ [ ✉️ INBOUND ] ━━━");
@@ -455,8 +473,11 @@ async fn run_bot_async(
             let reg = reg.clone();
             async move {
                 let text = commands::extract_message_text(&ctx.message);
+                let is_non_chat = commands::is_broadcast_chat(&ctx.info.source.chat)
+                    || commands::is_newsletter_chat(&ctx.info.source.chat);
+
                 // Simpan pesan view-once ke cache per-chat agar bisa dibuka dengan /rvo
-                if ctx.message.is_view_once() {
+                if !is_non_chat && ctx.message.is_view_once() {
                     let chat_id = ctx.info.source.chat.to_string();
                     reg.bot_ctx.store_view_once(chat_id, Arc::clone(&ctx.message));
                 }
@@ -475,6 +496,10 @@ async fn run_bot_async(
                 // Cetak log vertikal berstruktur jika pesan memiliki teks
                 if let Some(t) = text {
                     log_inbound_message(&ctx, t).await;
+                }
+
+                if is_non_chat {
+                    return;
                 }
 
                 let handled = reg.dispatch(&ctx).await;

@@ -420,6 +420,22 @@ pub fn is_group_chat(chat: &whatsapp_rust::Jid) -> bool {
     chat.server == whatsapp_rust::Server::Group || chat.to_string().to_ascii_lowercase().ends_with("@g.us")
 }
 
+pub fn is_status_broadcast(chat: &whatsapp_rust::Jid) -> bool {
+    chat.to_string().eq_ignore_ascii_case("status@broadcast")
+        || (chat.server == whatsapp_rust::Server::Broadcast
+            && chat.user_base().eq_ignore_ascii_case("status"))
+}
+
+pub fn is_broadcast_chat(chat: &whatsapp_rust::Jid) -> bool {
+    chat.server == whatsapp_rust::Server::Broadcast
+        || chat.to_string().to_ascii_lowercase().ends_with("@broadcast")
+}
+
+pub fn is_newsletter_chat(chat: &whatsapp_rust::Jid) -> bool {
+    chat.server == whatsapp_rust::Server::Newsletter
+        || chat.to_string().to_ascii_lowercase().ends_with("@newsletter")
+}
+
 pub async fn is_owner(ctx: &MessageContext, bot: &BotContext) -> bool {
     // 1. Pesan dikirim dari akun bot itu sendiri (is_from_me)
     if ctx.info.source.is_from_me {
@@ -619,6 +635,10 @@ impl CommandRegistry {
     }
 
     pub async fn dispatch(&self, ctx: &MessageContext) -> bool {
+        if is_broadcast_chat(&ctx.info.source.chat) || is_newsletter_chat(&ctx.info.source.chat) {
+            return false;
+        }
+
         // Ambil teks baik dari percakapan maupun dari caption media
         let text = match extract_message_text(&ctx.message) {
             Some(t) => t,
