@@ -29,6 +29,7 @@ pub mod owner;
 pub mod online;
 pub mod rvo;
 pub mod resolver;
+pub mod resolver_proxy;
 
 pub type CommandResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;

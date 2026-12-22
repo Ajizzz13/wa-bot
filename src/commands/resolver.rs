@@ -1,5 +1,7 @@
 use serde_json::Value;
 
+use super::resolver_proxy;
+
 pub const RESOLVER_BASE_URL: &str = "https://wa-media-resolver.azizawaludin928.workers.dev";
 pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36";
 
@@ -29,6 +31,7 @@ pub struct ResolvedMedia {
     pub via: String,
     pub title: String,
     pub author_username: Option<String>,
+    pub cached: bool,
     pub items: Vec<ResolvedItem>,
 }
 
@@ -145,6 +148,8 @@ fn parse_resolve_response(val: &Value) -> Result<ResolvedMedia, String> {
         return Err("resolver tidak mengembalikan media".to_string());
     }
 
+    let cached = val.get("cached").and_then(Value::as_bool).unwrap_or(false);
+
     Ok(ResolvedMedia {
         platform,
         id,
@@ -152,18 +157,40 @@ fn parse_resolve_response(val: &Value) -> Result<ResolvedMedia, String> {
         via,
         title,
         author_username,
+        cached,
         items,
     })
 }
 
-pub fn resolve_media(agent: &ureq::Agent, url: &str) -> Result<ResolvedMedia, String> {
-    let base = std::env::var("WA_MEDIA_RESOLVER_URL")
-        .ok()
-        .map(|s| s.trim().trim_end_matches('/').to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| RESOLVER_BASE_URL.to_string());
-    let endpoint = format!("{base}/v1/resolve?url={}", percent_encode(url.trim()));
+enum AttemptError {
+    Retryable(String),
+    Final(String),
+}
 
+impl AttemptError {
+    fn message(&self) -> String {
+        match self {
+            AttemptError::Retryable(message) | AttemptError::Final(message) => message.clone(),
+        }
+    }
+}
+
+fn build_endpoint(base: &str, url: &str, proxy: Option<&str>) -> String {
+    let mut endpoint = format!("{base}/v1/resolve?url={}", percent_encode(url.trim()));
+    if let Some(proxy) = proxy.filter(|p| !p.is_empty()) {
+        endpoint.push_str("&proxy=");
+        endpoint.push_str(&percent_encode(proxy));
+    }
+    endpoint
+}
+
+fn resolve_once(
+    agent: &ureq::Agent,
+    base: &str,
+    url: &str,
+    proxy: Option<&str>,
+) -> Result<ResolvedMedia, AttemptError> {
+    let endpoint = build_endpoint(base, url, proxy);
     let mut resp = agent
         .get(&endpoint)
         .config()
@@ -172,17 +199,79 @@ pub fn resolve_media(agent: &ureq::Agent, url: &str) -> Result<ResolvedMedia, St
         .header("User-Agent", USER_AGENT)
         .header("Accept", "application/json")
         .call()
-        .map_err(|e| format!("request resolver gagal: {e}"))?;
+        .map_err(|e| AttemptError::Retryable(format!("request resolver gagal: {e}")))?;
 
+    let status = resp.status().as_u16();
     let body = resp
         .body_mut()
         .with_config()
         .limit(2 * 1024 * 1024)
         .read_to_string()
-        .map_err(|e| format!("gagal membaca response resolver: {e}"))?;
-    let val: Value =
-        serde_json::from_str(&body).map_err(|e| format!("response resolver tidak valid: {e}"))?;
-    parse_resolve_response(&val)
+        .map_err(|e| AttemptError::Retryable(format!("gagal membaca response resolver: {e}")))?;
+    let val: Value = serde_json::from_str(&body).map_err(|e| {
+        let message = format!("response resolver tidak valid: {e}");
+        if status >= 500 {
+            AttemptError::Retryable(message)
+        } else {
+            AttemptError::Final(message)
+        }
+    })?;
+
+    match parse_resolve_response(&val) {
+        Ok(media) => Ok(media),
+        Err(message) => {
+            let code = val
+                .pointer("/error/code")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if code == "upstream_failed" || status >= 500 {
+                Err(AttemptError::Retryable(message))
+            } else {
+                Err(AttemptError::Final(message))
+            }
+        }
+    }
+}
+
+fn observe_proxy_result(proxy: &str, media: &ResolvedMedia) {
+    if media.cached {
+        return;
+    }
+    if media.via == "web:proxy" {
+        resolver_proxy::report_success(proxy);
+    } else if !media.via.starts_with("web:") {
+        // Direct web extraction was unavailable and the fallback API answered instead,
+        // which means the Worker's proxy attempt failed for this proxy.
+        resolver_proxy::report_failure(proxy);
+    }
+}
+
+pub fn resolve_media(agent: &ureq::Agent, url: &str) -> Result<ResolvedMedia, String> {
+    let base = std::env::var("WA_MEDIA_RESOLVER_URL")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| RESOLVER_BASE_URL.to_string());
+
+    if !resolver_proxy::url_uses_proxy(url) {
+        return resolve_once(agent, &base, url, None).map_err(|e| e.message());
+    }
+
+    let candidates = resolver_proxy::select_candidates(agent);
+    for proxy in &candidates {
+        match resolve_once(agent, &base, url, Some(proxy)) {
+            Ok(media) => {
+                observe_proxy_result(proxy, &media);
+                return Ok(media);
+            }
+            Err(AttemptError::Retryable(_)) => {
+                resolver_proxy::report_failure(proxy);
+            }
+            Err(AttemptError::Final(message)) => return Err(message),
+        }
+    }
+
+    resolve_once(agent, &base, url, None).map_err(|e| e.message())
 }
 
 #[cfg(test)]
@@ -243,5 +332,38 @@ mod tests {
             percent_encode("https://www.facebook.com/watch/?v=1&x=a b"),
             "https%3A%2F%2Fwww.facebook.com%2Fwatch%2F%3Fv%3D1%26x%3Da%20b"
         );
+    }
+
+    #[test]
+    fn builds_endpoint_with_optional_proxy() {
+        let base = "https://worker.example";
+        let url = "https://vt.tiktok.com/ZSG7PxE17/";
+        assert_eq!(
+            build_endpoint(base, url, None),
+            "https://worker.example/v1/resolve?url=https%3A%2F%2Fvt.tiktok.com%2FZSG7PxE17%2F"
+        );
+        assert_eq!(
+            build_endpoint(base, url, Some("socks4://103.23.100.9:1080")),
+            "https://worker.example/v1/resolve?url=https%3A%2F%2Fvt.tiktok.com%2FZSG7PxE17%2F&proxy=socks4%3A%2F%2F103.23.100.9%3A1080"
+        );
+    }
+
+    #[test]
+    fn parses_cached_flag() {
+        let val = serde_json::json!({
+            "v": 1,
+            "ok": true,
+            "platform": "tiktok",
+            "id": "1",
+            "kind": "video",
+            "via": "web:proxy",
+            "cached": true,
+            "items": [
+                { "type": "video", "url": "https://cdn.example/v.mp4", "mime": "video/mp4" }
+            ]
+        });
+        let parsed = parse_resolve_response(&val).expect("valid cached response");
+        assert!(parsed.cached);
+        assert_eq!(parsed.via, "web:proxy");
     }
 }
