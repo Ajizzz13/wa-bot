@@ -180,7 +180,7 @@ jobs:
           cp target/x86_64-unknown-linux-musl/release/wa-bot wa-bot-linux-x86_64-musl
           chmod +x wa-bot-linux-x86_64-musl
           SHA256=$(sha256sum wa-bot-linux-x86_64-musl | awk '{print $1}')
-          SHORT_SHA="${GITHUB_SHA::7}"
+          SHORT_SHA=$(printf '%.7s' "$GITHUB_SHA")
           BUILT_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
           printf '{"sha":"%s","short_sha":"%s","sha256":"%s","built_at":"%s"}\n' \
             "$GITHUB_SHA" "$SHORT_SHA" "$SHA256" "$BUILT_AT" > release.json
