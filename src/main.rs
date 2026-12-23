@@ -103,6 +103,12 @@ pub fn trim_process_memory() {
 }
 
 fn configure_memory_allocator() {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        // Mencegah kernel mempromosikan heap bot ke blok 2 MB (AnonHugePages).
+        let _ = libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0);
+    }
+
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe {
         libc::mallopt(libc::M_ARENA_MAX, 2);
@@ -259,10 +265,9 @@ fn execute_run(cfg: cli::RunConfig) -> Result<(), Box<dyn std::error::Error>> {
     configure_memory_allocator();
     MEMORY_MONITOR_ENABLED.store(cfg.memory_monitor, Ordering::Relaxed);
 
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .max_blocking_threads(8)
-        .thread_keep_alive(Duration::from_secs(10))
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(4)
+        .thread_keep_alive(Duration::from_secs(5))
         .enable_all()
         .build()?;
     let res = rt.block_on(run_bot_async(cfg, term_watcher));

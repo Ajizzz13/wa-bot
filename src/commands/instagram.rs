@@ -286,8 +286,8 @@ impl Command for Instagram {
             }
             crate::media_memory_checkpoint("ig extracted");
 
-            // Paralelkan unduh + konversi + upload hingga 2 slide sekaligus agar hemat RAM
-            let slide_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
+            // Proses slide berurutan (1 permit) agar lonjakan RAM tetap rendah
+            let slide_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
             let mut join_set = tokio::task::JoinSet::new();
 
             for (idx, item) in post.items.iter().cloned().enumerate() {
@@ -341,6 +341,7 @@ impl Command for Instagram {
                                     .limit(MAX_IMAGE_BYTES)
                                     .read_to_vec()
                                     .ok()?;
+                                drop(resp);
                                 if raw.is_empty() {
                                     return None;
                                 }

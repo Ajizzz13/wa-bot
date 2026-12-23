@@ -64,6 +64,7 @@ fn download_image(
         .limit(MAX_IMAGE_BYTES)
         .read_to_vec()
         .ok()?;
+    drop(resp);
     if raw.is_empty() {
         return None;
     }
@@ -343,7 +344,7 @@ impl Command for Facebook {
                         ));
                         ctx.send_message(message).await?;
                     } else {
-                        let slide_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
+                        let slide_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
                         let mut join_set = tokio::task::JoinSet::new();
 
                         for (idx, item) in image_items.into_iter().enumerate() {

@@ -93,13 +93,14 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          cache-on-failure: true
-          shared-key: musl-x86_64
+          cache-on-failure: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: musl-x86_64-fast
 
       - name: Install missing build tools
         run: |
           MISSING=""
-          for tool in nasm make file; do
+          for tool in nasm make; do
             if ! command -v "$tool" >/dev/null 2>&1; then
               MISSING="$MISSING $tool"
             fi
@@ -109,7 +110,7 @@ jobs:
             apt-get install -y -qq --no-install-recommends $MISSING
             rm -rf /var/lib/apt/lists/*
           else
-            echo "Build tools sudah tersedia (nasm, make, file)."
+            echo "Build tools sudah tersedia (nasm, make)."
           fi
 
       - name: Configure musl cross-compiler in PATH
@@ -148,15 +149,22 @@ jobs:
       - name: Verify static binary
         run: |
           BIN="target/x86_64-unknown-linux-musl/release/wa-bot"
-          file "$BIN"
-          if ldd "$BIN" 2>&1 | grep -q "libc\.so"; then
+          if command -v file >/dev/null 2>&1; then
+            file "$BIN"
+          fi
+          if command -v ldd >/dev/null 2>&1 && ldd "$BIN" 2>&1 | grep -q "libc\.so"; then
             echo "ERROR: Binary masih terhubung dinamis ke libc!"
             ldd "$BIN"
             exit 1
           fi
+          if command -v readelf >/dev/null 2>&1 && readelf -d "$BIN" 2>/dev/null | grep -q "(NEEDED)"; then
+            echo "ERROR: Binary masih memiliki dynamic NEEDED entries!"
+            readelf -d "$BIN" | grep "(NEEDED)"
+            exit 1
+          fi
 
       - name: Test
-        run: cargo test --target x86_64-unknown-linux-musl --bin wa-bot
+        run: cargo test --release --target x86_64-unknown-linux-musl --bin wa-bot
 
       - uses: actions/upload-artifact@v4
         with:
@@ -165,41 +173,37 @@ jobs:
           compression-level: 1
           retention-days: 30
 
-  publish:
-    name: Publish Release & Notify Webhook
-    needs: build
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: wa-bot-linux-x86_64-musl
-          path: dist
-
-      - name: Publish rolling latest release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Prepare release assets
+        id: release-meta
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: |
-          cp dist/wa-bot wa-bot-linux-x86_64-musl
+          cp target/x86_64-unknown-linux-musl/release/wa-bot wa-bot-linux-x86_64-musl
           chmod +x wa-bot-linux-x86_64-musl
           SHA256=$(sha256sum wa-bot-linux-x86_64-musl | awk '{print $1}')
           SHORT_SHA="${GITHUB_SHA::7}"
           BUILT_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
           printf '{"sha":"%s","short_sha":"%s","sha256":"%s","built_at":"%s"}\n' \
             "$GITHUB_SHA" "$SHORT_SHA" "$SHA256" "$BUILT_AT" > release.json
+          echo "short_sha=$SHORT_SHA" >> "$GITHUB_OUTPUT"
+          echo "built_at=$BUILT_AT" >> "$GITHUB_OUTPUT"
 
-          if gh release view latest -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload latest wa-bot-linux-x86_64-musl release.json --clobber -R "$GITHUB_REPOSITORY"
-            gh release edit latest -R "$GITHUB_REPOSITORY" --title "Latest Build ($SHORT_SHA)" --notes "Commit: $GITHUB_SHA ($BUILT_AT)"
-          else
-            gh release create latest wa-bot-linux-x86_64-musl release.json \
-              -R "$GITHUB_REPOSITORY" \
-              --target "$GITHUB_SHA" \
-              --title "Latest Build ($SHORT_SHA)" \
-              --notes "Commit: $GITHUB_SHA ($BUILT_AT)"
-          fi
+      - name: Publish rolling latest release
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          target_commitish: ${{ github.sha }}
+          name: "Latest Build (${{ steps.release-meta.outputs.short_sha }})"
+          body: "Commit: ${{ github.sha }} (${{ steps.release-meta.outputs.built_at }})"
+          fail_on_unmatched_files: true
+          files: |
+            wa-bot-linux-x86_64-musl
+            release.json
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Trigger instant auto-update webhook
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           WEBHOOK_URL: ${{ secrets.UPDATE_WEBHOOK_URL }}
           WEBHOOK_SECRET: ${{ secrets.UPDATE_WEBHOOK_SECRET }}
