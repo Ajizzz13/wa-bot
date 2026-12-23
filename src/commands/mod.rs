@@ -198,7 +198,11 @@ pub struct BotContext {
     pub update_notify: Arc<tokio::sync::Notify>,
     pub games: Arc<games::GameManager>,
     pub schedules: Arc<std::sync::RwLock<Vec<online::OnlineSchedule>>>,
-    pub last_view_once: Arc<std::sync::RwLock<std::collections::HashMap<String, Arc<whatsapp_rust::prelude::wa::Message>>>>,
+    pub last_view_once: Arc<
+        std::sync::RwLock<
+            std::collections::HashMap<String, (Arc<whatsapp_rust::prelude::wa::Message>, Instant)>,
+        >,
+    >,
 }
 
 impl BotContext {
@@ -397,16 +401,39 @@ impl BotContext {
         }
     }
     pub fn store_view_once(&self, chat: String, msg: Arc<whatsapp_rust::prelude::wa::Message>) {
+        const MAX_VIEW_ONCE_ENTRIES: usize = 32;
         if let Ok(mut g) = self.last_view_once.write() {
-            if g.len() > 32 {
-                g.clear();
+            let now = Instant::now();
+            g.retain(|_, (_, ts)| now.saturating_duration_since(*ts) < std::time::Duration::from_secs(30 * 60));
+            if !g.contains_key(&chat) && g.len() >= MAX_VIEW_ONCE_ENTRIES {
+                if let Some(oldest_key) = g
+                    .iter()
+                    .min_by_key(|(_, (_, ts))| *ts)
+                    .map(|(k, _)| k.clone())
+                {
+                    g.remove(&oldest_key);
+                }
             }
-            g.insert(chat, msg);
+            g.insert(chat, (msg, now));
+        }
+    }
+
+    pub fn prune_view_once(&self, max_age: std::time::Duration) {
+        if let Ok(mut g) = self.last_view_once.write() {
+            let now = Instant::now();
+            g.retain(|_, (_, ts)| now.saturating_duration_since(*ts) < max_age);
+            if g.is_empty() || (g.capacity() > 16 && g.capacity() > g.len() * 4) {
+                g.shrink_to_fit();
+            }
         }
     }
 
     pub fn get_last_view_once(&self, chat: &str) -> Option<Arc<whatsapp_rust::prelude::wa::Message>> {
-        self.last_view_once.read().ok()?.get(chat).cloned()
+        self.last_view_once
+            .read()
+            .ok()?
+            .get(chat)
+            .map(|(msg, _)| Arc::clone(msg))
     }
 }
 fn normalize_group_key(raw: &str) -> String {
@@ -540,10 +567,7 @@ pub struct MediaHeapGuard;
 
 impl Drop for MediaHeapGuard {
     fn drop(&mut self) {
-        #[cfg(target_env = "gnu")]
-        unsafe {
-            libc::malloc_trim(0);
-        }
+        crate::trim_process_memory();
     }
 }
 
@@ -609,6 +633,9 @@ impl CommandRegistry {
         let st = load_settings();
         let http: ureq::Agent = ureq::config::Config::builder()
             .timeout_global(Some(std::time::Duration::from_secs(60)))
+            .max_idle_connections(6)
+            .max_idle_connections_per_host(2)
+            .max_idle_age(std::time::Duration::from_secs(15))
             .build()
             .into();
         Self {

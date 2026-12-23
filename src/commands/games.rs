@@ -416,6 +416,14 @@ impl ActiveGame {
     }
 }
 
+struct SessionCancel(std::sync::Arc<tokio::sync::Notify>);
+
+impl Drop for SessionCancel {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
+
 #[derive(Clone)]
 pub struct SuitPvpRoom {
     pub id: u64,
@@ -429,6 +437,7 @@ pub struct SuitPvpRoom {
     pub p1_choice: Option<&'static str>,
     pub p2_choice: Option<&'static str>,
     pub expires_at: Instant,
+    cancel_guard: std::sync::Arc<SessionCancel>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -483,6 +492,7 @@ pub struct WwSession {
 struct SessionEntry {
     id: u64,
     game: ActiveGame,
+    cancel_guard: std::sync::Arc<SessionCancel>,
 }
 
 pub struct GameManager {
@@ -531,6 +541,28 @@ impl GameManager {
         self.sessions.read().unwrap().contains_key(chat)
     }
 
+    pub fn cleanup_all_expired(&self) {
+        let now = Instant::now();
+        if let Ok(mut map) = self.sessions.write() {
+            map.retain(|_, sess| now < sess.game.expires_at());
+            if map.is_empty() || (map.capacity() > 16 && map.capacity() > map.len() * 4) {
+                map.shrink_to_fit();
+            }
+        }
+        if let Ok(mut rooms) = self.suit_rooms.write() {
+            rooms.retain(|r| now < r.expires_at);
+            if rooms.is_empty() || (rooms.capacity() > 16 && rooms.capacity() > rooms.len() * 4) {
+                rooms.shrink_to_fit();
+            }
+        }
+        if let Ok(mut wws) = self.ww_sessions.write() {
+            wws.retain(|_, s| now < s.expires_at);
+            if wws.is_empty() || (wws.capacity() > 16 && wws.capacity() > wws.len() * 4) {
+                wws.shrink_to_fit();
+            }
+        }
+    }
+
     fn cleanup_expired(&self, chat: &str) {
         if let Ok(mut map) = self.sessions.write() {
             if let Some(sess) = map.get(chat) {
@@ -555,14 +587,23 @@ impl GameManager {
         timeout_secs: u64,
     ) {
         let id = next_session_id();
-        self.sessions
-            .write()
-            .unwrap()
-            .insert(chat.clone(), SessionEntry { id, game });
+        let cancel = std::sync::Arc::new(tokio::sync::Notify::new());
+        let cancel_guard = std::sync::Arc::new(SessionCancel(std::sync::Arc::clone(&cancel)));
+        self.sessions.write().unwrap().insert(
+            chat.clone(),
+            SessionEntry {
+                id,
+                game,
+                cancel_guard,
+            },
+        );
 
         let mgr = std::sync::Arc::clone(self);
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(timeout_secs)).await;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(timeout_secs)) => {},
+                _ = cancel.notified() => return,
+            }
             let expired = {
                 let mut map = mgr.sessions.write().unwrap();
                 match map.get(&chat) {
@@ -1130,8 +1171,10 @@ pub async fn handle_game_input(ctx: &MessageContext, bot: &BotContext, text: &st
                     let mut map = bot.games.sessions.write().unwrap();
                     if all_found {
                         map.remove(&chat);
-                    } else {
-                        map.insert(chat.clone(), SessionEntry { id: sess_id, game: ActiveGame::Family(fam.clone()) });
+                    } else if let Some(entry) = map.get_mut(&chat) {
+                        if entry.id == sess_id {
+                            entry.game = ActiveGame::Family(fam.clone());
+                        }
                     }
                 }
                 let mut board = format_family_board(&fam);
@@ -1189,8 +1232,10 @@ pub async fn handle_game_input(ctx: &MessageContext, bot: &BotContext, text: &st
                     let mut map = bot.games.sessions.write().unwrap();
                     if won {
                         map.remove(&chat);
-                    } else {
-                        map.insert(chat.clone(), SessionEntry { id: sess_id, game: ActiveGame::Bomb(b.clone()) });
+                    } else if let Some(entry) = map.get_mut(&chat) {
+                        if entry.id == sess_id {
+                            entry.game = ActiveGame::Bomb(b.clone());
+                        }
                     }
                 }
                 let mut board = format_bomb_board(&b);
@@ -1233,8 +1278,10 @@ pub async fn handle_game_input(ctx: &MessageContext, bot: &BotContext, text: &st
                     let mut map = bot.games.sessions.write().unwrap();
                     if won {
                         map.remove(&chat);
-                    } else {
-                        map.insert(chat.clone(), SessionEntry { id: sess_id, game: ActiveGame::Minesweeper(ms.clone()) });
+                    } else if let Some(entry) = map.get_mut(&chat) {
+                        if entry.id == sess_id {
+                            entry.game = ActiveGame::Minesweeper(ms.clone());
+                        }
                     }
                 }
                 let board = format_minesweeper_board(&ms, won);
@@ -1273,8 +1320,10 @@ pub async fn handle_game_input(ctx: &MessageContext, bot: &BotContext, text: &st
                 let mut map = bot.games.sessions.write().unwrap();
                 if won || lost {
                     map.remove(&chat);
-                } else {
-                    map.insert(chat.clone(), SessionEntry { id: sess_id, game: ActiveGame::Hangman(hm.clone()) });
+                } else if let Some(entry) = map.get_mut(&chat) {
+                    if entry.id == sess_id {
+                        entry.game = ActiveGame::Hangman(hm.clone());
+                    }
                 }
             }
 
@@ -1337,7 +1386,11 @@ pub async fn handle_game_input(ctx: &MessageContext, bot: &BotContext, text: &st
                 };
                 {
                     let mut map = bot.games.sessions.write().unwrap();
-                    map.insert(chat.clone(), SessionEntry { id: sess_id, game: ActiveGame::Angka(ag.clone()) });
+                    if let Some(entry) = map.get_mut(&chat) {
+                        if entry.id == sess_id {
+                            entry.game = ActiveGame::Angka(ag.clone());
+                        }
+                    }
                 }
                 let _ = ctx
                     .reply_quoting(format!(
@@ -1375,7 +1428,11 @@ pub async fn handle_game_input(ctx: &MessageContext, bot: &BotContext, text: &st
                 } else {
                     {
                         let mut map = bot.games.sessions.write().unwrap();
-                        map.insert(chat.clone(), SessionEntry { id: sess_id, game: ActiveGame::Blackjack(bj.clone()) });
+                        if let Some(entry) = map.get_mut(&chat) {
+                            if entry.id == sess_id {
+                                entry.game = ActiveGame::Blackjack(bj.clone());
+                            }
+                        }
                     }
                     let _ = ctx
                         .reply_quoting(format!(
@@ -2002,6 +2059,9 @@ impl Command for Suit {
                     let chat = ctx.info.source.chat.to_string();
                     let room_id = next_session_id();
                     bot.games.cleanup_expired(&chat);
+                    let cancel = std::sync::Arc::new(tokio::sync::Notify::new());
+                    let cancel_guard =
+                        std::sync::Arc::new(SessionCancel(std::sync::Arc::clone(&cancel)));
                     {
                         let mut rooms = bot.games.suit_rooms.write().unwrap();
                         rooms.retain(|r| r.chat != chat);
@@ -2017,6 +2077,7 @@ impl Command for Suit {
                             p1_choice: None,
                             p2_choice: None,
                             expires_at: Instant::now() + Duration::from_secs(60),
+                            cancel_guard,
                         });
                     }
                     // Timer 60 detik jika tantangan tidak direspons
@@ -2025,7 +2086,10 @@ impl Command for Suit {
                     let chat_clone = chat.clone();
                     let p2_display = p2_id.clone();
                     tokio::spawn(async move {
-                        tokio::time::sleep(Duration::from_secs(60)).await;
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_secs(60)) => {},
+                            _ = cancel.notified() => return,
+                        }
                         let expired = {
                             let mut rooms = mgr.suit_rooms.write().unwrap();
                             if let Some(pos) = rooms.iter().position(|r| r.id == room_id && !r.accepted) {

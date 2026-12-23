@@ -18,23 +18,39 @@ use webp::{AnimEncoder, AnimFrame, WebPConfig};
 const MAX_WEBP_BYTES: usize = 1024 * 1024;
 const ASPECT_MIN: f64 = 0.75;
 const ASPECT_MAX: f64 = 1.35;
-const MAX_ANIM_FRAMES: usize = 80;
+const MAX_ANIM_FRAMES: usize = 48;
 const OPUS_RATE: u32 = 48_000;
 const FRAME_SAMPLES: usize = 960;
+const MAX_DEBUG_LOG_BYTES: u64 = 256 * 1024;
 
 pub type VResult<T> = Result<T, String>;
 
-/// Debug log ke file agar tidak tertelan journald suppression.
+fn debug_log_enabled() -> bool {
+    std::env::var("WA_STICKER_DEBUG")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+/// Debug log ke file hanya saat WA_STICKER_DEBUG=1 (dibatasi 256 KB).
 pub fn dbg(msg: &str) {
+    if !debug_log_enabled() {
+        return;
+    }
     use std::io::Write;
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    let path = crate::cli::data_file("sticker-debug.log");
+    let truncate = std::fs::metadata(&path)
+        .map(|m| m.len() >= MAX_DEBUG_LOG_BYTES)
+        .unwrap_or(false);
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
-        .append(true)
-        .open(crate::cli::data_file("sticker-debug.log"))
+        .write(true)
+        .append(!truncate)
+        .truncate(truncate)
+        .open(path)
     {
         let _ = writeln!(f, "[{secs}] {msg}");
     }
@@ -62,20 +78,26 @@ pub struct SoundAudio {
     pub seconds: u32,
 }
 
-fn target_dimensions(width: u32, height: u32) -> (u32, u32, bool) {
+fn target_dimensions_max(width: u32, height: u32, max_dim: u32) -> (u32, u32, bool) {
     let (w, h) = (width.max(1), height.max(1));
+    let max_f = max_dim as f64;
     let ratio = w as f64 / h as f64;
     if (ASPECT_MIN..=ASPECT_MAX).contains(&ratio) {
         if w >= h {
-            let nh = ((512.0 * h as f64 / w as f64).round() as u32).clamp(1, 512);
-            (512, nh, true)
+            let nh = ((max_f * h as f64 / w as f64).round() as u32).clamp(1, max_dim);
+            (max_dim, nh, true)
         } else {
-            let nw = ((512.0 * w as f64 / h as f64).round() as u32).clamp(1, 512);
-            (nw, 512, true)
+            let nw = ((max_f * w as f64 / h as f64).round() as u32).clamp(1, max_dim);
+            (nw, max_dim, true)
         }
     } else {
-        (512, 512, false)
+        (max_dim, max_dim, false)
     }
+}
+
+#[cfg(test)]
+fn target_dimensions(width: u32, height: u32) -> (u32, u32, bool) {
+    target_dimensions_max(width, height, 512)
 }
 
 /// Baca durasi/dimensi dari kontainer MP4 tanpa subprocess.
@@ -144,7 +166,13 @@ fn avcc_to_annex_b(sample: &[u8]) -> Vec<u8> {
 
 fn effective_fps_and_limit(seconds: u32) -> (u32, usize) {
     let secs = seconds.clamp(1, 10);
-    let fps = if secs <= 7 { 10 } else { 8 };
+    let fps = if secs <= 5 {
+        8
+    } else if secs <= 7 {
+        6
+    } else {
+        5
+    };
     let limit = ((secs * fps) as usize).clamp(1, MAX_ANIM_FRAMES);
     (fps, limit)
 }
@@ -270,8 +298,9 @@ fn frame_rgba(yuv: &DecodedYUV<'_>, tw: u32, th: u32, keep_aspect: bool) -> VRes
 /// access-unit utuh, SPS/PPS dari avcC disisipkan sebelum keyframe, dan
 /// decoder memakai `Flush::NoFlush`.
 pub fn convert(video_bytes: &[u8], info: VideoInfo) -> VResult<VideoSticker> {
-    let (tw, th, keep_aspect) = target_dimensions(info.width, info.height);
     let seconds = info.seconds.clamp(1, 10);
+    let max_dim = if seconds <= 5 { 512 } else { 416 };
+    let (tw, th, keep_aspect) = target_dimensions_max(info.width, info.height, max_dim);
     let (target_fps, limit_frames) = effective_fps_and_limit(seconds);
 
     let mut reader = Mp4Reader::read_header(Cursor::new(video_bytes), video_bytes.len() as u64)
@@ -754,7 +783,7 @@ mod tests {
 
     #[test]
     fn adaptive_fps_caps_total_frames() {
-        assert_eq!(effective_fps_and_limit(4), (10, 40));
-        assert_eq!(effective_fps_and_limit(10), (8, 80));
+        assert_eq!(effective_fps_and_limit(4), (8, 32));
+        assert_eq!(effective_fps_and_limit(10), (5, 48));
     }
 }

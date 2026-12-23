@@ -15,7 +15,7 @@ const DEFAULT_MAX_CANDIDATES: usize = 2;
 const MAX_SOURCE_BYTES: u64 = 512 * 1024;
 const SOURCE_TIMEOUT_SECS: u64 = 10;
 const LIVENESS_SCAN_LIMIT: usize = 96;
-const LIVENESS_THREADS: usize = 24;
+const LIVENESS_THREADS: usize = 4;
 const LIVENESS_TIMEOUT_MS: u64 = 1200;
 
 #[derive(Debug, Clone)]
@@ -361,11 +361,13 @@ fn filter_reachable(urls: Vec<String>) -> Vec<String> {
             });
         }
     });
-    candidates
+    let reachable: Vec<String> = candidates
         .into_iter()
         .zip(flags)
         .filter_map(|(url, flag)| flag.load(Ordering::Relaxed).then_some(url))
-        .collect()
+        .collect();
+    crate::trim_process_memory();
+    reachable
 }
 
 fn parse_proxy_list(text: &str) -> Vec<String> {

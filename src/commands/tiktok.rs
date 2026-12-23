@@ -329,7 +329,7 @@ impl Command for TikTok {
                         ctx.send_message(message).await?;
                     }
                     TikTokMedia::Photos(photo_items) => {
-                        let slide_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
+                        let slide_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
                         let mut join_set = tokio::task::JoinSet::new();
 
                         for (idx, photo) in photo_items.iter().cloned().enumerate() {

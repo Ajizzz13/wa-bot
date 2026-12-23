@@ -450,6 +450,12 @@ impl Command for Sticker {
                         Ok(true)
                     }
                     MediaTarget::Video(vid, wa_seconds) => {
+                        if let Some(s) = wa_seconds.filter(|s| *s > 10) {
+                            eprintln!("[StickerVideo] rejected before download: {s}s > 10s");
+                            ctx.reply_quoting("❌ Durasi video maksimal 10 detik untuk stiker.").await?;
+                            return Ok(false);
+                        }
+
                         let video_bytes = tokio::time::timeout(
                             Duration::from_secs(60),
                             ctx.client.download(vid, DownloadLimits::default()),
@@ -478,16 +484,19 @@ impl Command for Sticker {
 
                                 sticker_video::dbg("sticker: convert done, audio next");
                                 let sound = if mute || !info.has_audio {
+                                    drop(video_bytes);
                                     None
                                 } else {
-                                    match sticker_video::audio(&video_bytes, sound_secs) {
+                                    let res = match sticker_video::audio(&video_bytes, sound_secs) {
                                         Ok(audio) => Some(audio),
                                         Err(e) => {
                                             sticker_video::dbg(&format!("audio failed: {e}"));
                                             eprintln!("gagal membuat audio stiker: {e}");
                                             None
                                         }
-                                    }
+                                    };
+                                    drop(video_bytes);
+                                    res
                                 };
                                 Ok(VideoStickerPrep::Ready { sticker, sound })
                             }),

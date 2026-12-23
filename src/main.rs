@@ -90,6 +90,18 @@ fn has_memory_flag() -> bool {
     MEMORY_MONITOR_ENABLED.load(Ordering::Relaxed)
 }
 
+pub fn trim_process_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::malloc_trim(0);
+    }
+
+    #[cfg(target_env = "musl")]
+    unsafe {
+        libmimalloc_sys::mi_collect(true);
+    }
+}
+
 fn configure_memory_allocator() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe {
@@ -405,6 +417,23 @@ async fn run_bot_async(
         webhook_secret,
         Arc::clone(&update_notify),
     ));
+
+    {
+        let reg_maint = Arc::clone(&registry);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(60));
+            // Lewati tick pertama saat startup.
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                reg_maint.bot_ctx.games.cleanup_all_expired();
+                reg_maint
+                    .bot_ctx
+                    .prune_view_once(Duration::from_secs(30 * 60));
+                trim_process_memory();
+            }
+        });
+    }
 
     let mut builder = Bot::builder()
         .with_backend(store)

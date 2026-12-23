@@ -343,7 +343,7 @@ impl Command for Facebook {
                         ));
                         ctx.send_message(message).await?;
                     } else {
-                        let slide_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
+                        let slide_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
                         let mut join_set = tokio::task::JoinSet::new();
 
                         for (idx, item) in image_items.into_iter().enumerate() {

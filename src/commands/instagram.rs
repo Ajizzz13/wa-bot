@@ -286,8 +286,8 @@ impl Command for Instagram {
             }
             crate::media_memory_checkpoint("ig extracted");
 
-            // Paralelkan unduh + konversi + upload hingga 4 slide sekaligus (hemat waktu 3-4x)
-            let slide_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
+            // Paralelkan unduh + konversi + upload hingga 2 slide sekaligus agar hemat RAM
+            let slide_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
             let mut join_set = tokio::task::JoinSet::new();
 
             for (idx, item) in post.items.iter().cloned().enumerate() {

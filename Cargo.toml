@@ -30,6 +30,7 @@ freefire-online = { git = "https://github.com/Ajizzz13/freefire-online-rust", re
 
 [target.'cfg(target_env = "musl")'.dependencies]
 mimalloc = "0.1"
+libmimalloc-sys = { version = "0.1", features = ["extended"] }
 
 [profile.release]
 opt-level = 3

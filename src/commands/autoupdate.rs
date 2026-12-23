@@ -643,6 +643,7 @@ pub async fn run_webhook_server(
     update_notify: Arc<Notify>,
 ) {
     let bind_addr = webhook_bind_addr();
+    let conn_sem = Arc::new(tokio::sync::Semaphore::new(8));
     loop {
         match TcpListener::bind(&bind_addr).await {
             Ok(listener) => {
@@ -650,10 +651,15 @@ pub async fn run_webhook_server(
                 loop {
                     match listener.accept().await {
                         Ok((stream, _)) => {
+                            let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                                drop(stream);
+                                continue;
+                            };
                             let flag = Arc::clone(&auto_update_flag);
                             let sec = Arc::clone(&webhook_secret);
                             let notify = Arc::clone(&update_notify);
                             tokio::spawn(async move {
+                                let _permit = permit;
                                 let _ = tokio::time::timeout(
                                     Duration::from_secs(5),
                                     handle_webhook_conn(stream, flag, sec, notify),
