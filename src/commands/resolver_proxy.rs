@@ -11,12 +11,12 @@ const DEFAULT_REFRESH_SECS: u64 = 1800;
 const SOURCE_FAILURE_RETRY_SECS: u64 = 60;
 const BASE_COOLDOWN_SECS: u64 = 45;
 const MAX_COOLDOWN_SECS: u64 = 900;
-const DEFAULT_MAX_CANDIDATES: usize = 2;
+const DEFAULT_MAX_CANDIDATES: usize = 4;
 const MAX_SOURCE_BYTES: u64 = 512 * 1024;
 const SOURCE_TIMEOUT_SECS: u64 = 10;
 const LIVENESS_SCAN_LIMIT: usize = 96;
-const LIVENESS_THREADS: usize = 4;
-const LIVENESS_TIMEOUT_MS: u64 = 1200;
+const LIVENESS_THREADS: usize = 12;
+const LIVENESS_TIMEOUT_MS: u64 = 900;
 
 #[derive(Debug, Clone)]
 struct Config {
@@ -197,11 +197,8 @@ fn pool() -> MutexGuard<'static, ProxyPool> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// True when the URL is TikTok/YouTube and its Worker resolution can use the optional proxy path.
-pub fn url_uses_proxy(url: &str) -> bool {
-    let Some((_, rest)) = url.trim().split_once("://") else {
-        return false;
-    };
+fn url_host(url: &str) -> Option<String> {
+    let (_, rest) = url.trim().split_once("://")?;
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     let hostport = authority.rsplit('@').next().unwrap_or(authority);
     let host = if let Some(bracketed) = hostport.strip_prefix('[') {
@@ -210,19 +207,39 @@ pub fn url_uses_proxy(url: &str) -> bool {
         hostport.split(':').next().unwrap_or("")
     };
     let host = host.trim_end_matches('.').to_ascii_lowercase();
-    if host.is_empty() {
+    (!host.is_empty()).then_some(host)
+}
+
+fn host_matches(host: &str, suffixes: &[&str]) -> bool {
+    suffixes
+        .iter()
+        .any(|suffix| host == *suffix || host.ends_with(&format!(".{suffix}")))
+}
+
+/// True when the URL is TikTok/YouTube and its Worker resolution can use the optional proxy path.
+pub fn url_uses_proxy(url: &str) -> bool {
+    let Some(host) = url_host(url) else {
         return false;
-    }
-    [
-        "tiktok.com",
-        "tiktokv.com",
-        "tiktokv.us",
-        "youtube.com",
-        "youtu.be",
-        "youtube-nocookie.com",
-    ]
-    .iter()
-    .any(|suffix| host == *suffix || host.ends_with(&format!(".{suffix}")))
+    };
+    host_matches(
+        &host,
+        &[
+            "tiktok.com",
+            "tiktokv.com",
+            "tiktokv.us",
+            "youtube.com",
+            "youtu.be",
+            "youtube-nocookie.com",
+        ],
+    )
+}
+
+/// True when the URL is YouTube (parallel direct retries first, proxy only as fallback).
+pub fn url_is_youtube(url: &str) -> bool {
+    let Some(host) = url_host(url) else {
+        return false;
+    };
+    host_matches(&host, &["youtube.com", "youtu.be", "youtube-nocookie.com"])
 }
 
 /// Choose up to `max_candidates` healthy proxies for the next resolver request.
@@ -469,6 +486,13 @@ mod tests {
         assert!(url_uses_proxy(
             "https://music.youtube.com/watch?v=-SEKt_0pdHM"
         ));
+        assert!(url_is_youtube("https://youtu.be/-SEKt_0pdHM"));
+        assert!(url_is_youtube(
+            "https://www.youtube.com/watch?v=-SEKt_0pdHM"
+        ));
+        assert!(!url_is_youtube("https://www.tiktok.com/@a/video/1"));
+        assert!(!url_is_youtube("https://notyoutube.com/x"));
+        assert!(!url_is_youtube("not a url"));
         assert!(!url_uses_proxy("https://www.facebook.com/share/v/1/"));
         assert!(!url_uses_proxy("https://not-tiktok.com/x"));
         assert!(!url_uses_proxy("https://notyoutube.com/x"));

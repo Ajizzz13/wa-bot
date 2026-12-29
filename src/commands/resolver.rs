@@ -1,9 +1,19 @@
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
 use serde_json::Value;
 
 use super::resolver_proxy;
 
 pub const RESOLVER_BASE_URL: &str = "https://wa-media-resolver.azizawaludin928.workers.dev";
 pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36";
+
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const YT_DIRECT_ATTEMPTS: usize = 4;
+const YT_PROXY_ATTEMPTS: usize = 4;
+const YT_DIRECT_PHASE_TIMEOUT: Duration = Duration::from_secs(14);
+const YT_PROXY_PHASE_TIMEOUT: Duration = Duration::from_secs(26);
+const YT_RETRY_PAUSE: Duration = Duration::from_millis(350);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedItem {
@@ -239,6 +249,7 @@ fn resolve_once(
         .get(&endpoint)
         .config()
         .http_status_as_error(false)
+        .timeout_global(Some(REQUEST_TIMEOUT))
         .build()
         .header("User-Agent", USER_AGENT)
         .header("Accept", "application/json")
@@ -254,7 +265,7 @@ fn resolve_once(
         .map_err(|e| AttemptError::Retryable(format!("gagal membaca response resolver: {e}")))?;
     let val: Value = serde_json::from_str(&body).map_err(|e| {
         let message = format!("response resolver tidak valid: {e}");
-        if status >= 500 {
+        if status >= 500 || status == 429 || status == 408 {
             AttemptError::Retryable(message)
         } else {
             AttemptError::Final(message)
@@ -268,7 +279,12 @@ fn resolve_once(
                 .pointer("/error/code")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            if code == "upstream_failed" || status >= 500 {
+            let retryable = code == "upstream_failed"
+                || status >= 500
+                || status == 429
+                || status == 408
+                || (proxy.is_some() && code == "bad_request");
+            if retryable {
                 Err(AttemptError::Retryable(message))
             } else {
                 Err(AttemptError::Final(message))
@@ -290,12 +306,151 @@ fn observe_proxy_result(proxy: &str, media: &ResolvedMedia) {
     }
 }
 
+enum BurstResult {
+    Success(ResolvedMedia),
+    AllFinal(String),
+    Failed(Option<String>),
+}
+
+fn spawn_burst(
+    agent: &ureq::Agent,
+    base: &str,
+    url: &str,
+    proxies: Vec<Option<String>>,
+) -> (mpsc::Receiver<Result<ResolvedMedia, AttemptError>>, usize) {
+    let (tx, rx) = mpsc::channel();
+    let mut spawned = 0usize;
+    for proxy in proxies {
+        let tx = tx.clone();
+        let agent = agent.clone();
+        let base = base.to_string();
+        let url = url.to_string();
+        let spawned_thread = std::thread::Builder::new()
+            .name("yt-resolver".to_string())
+            .spawn(move || {
+                let outcome = resolve_once(&agent, &base, &url, proxy.as_deref());
+                if let Some(proxy) = proxy.as_deref() {
+                    match &outcome {
+                        Ok(media) => observe_proxy_result(proxy, media),
+                        Err(AttemptError::Retryable(_)) => resolver_proxy::report_failure(proxy),
+                        Err(AttemptError::Final(_)) => {}
+                    }
+                }
+                let _ = tx.send(outcome);
+            });
+        if spawned_thread.is_ok() {
+            spawned += 1;
+        }
+    }
+    (rx, spawned)
+}
+
+fn run_burst(
+    agent: &ureq::Agent,
+    base: &str,
+    url: &str,
+    proxies: Vec<Option<String>>,
+    timeout: Duration,
+) -> BurstResult {
+    let (rx, expected) = spawn_burst(agent, base, url, proxies);
+    if expected == 0 {
+        return BurstResult::Failed(None);
+    }
+    let deadline = Instant::now() + timeout;
+    let mut received = 0usize;
+    let mut final_count = 0usize;
+    let mut last_error: Option<String> = None;
+    while received < expected {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            last_error.get_or_insert_with(|| "waktu tunggu resolver habis".to_string());
+            break;
+        }
+        match rx.recv_timeout(remaining) {
+            Ok(Ok(media)) => return BurstResult::Success(media),
+            Ok(Err(error)) => {
+                match error {
+                    AttemptError::Retryable(message) => last_error = Some(message),
+                    AttemptError::Final(message) => {
+                        final_count += 1;
+                        last_error = Some(message);
+                    }
+                }
+                received += 1;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                last_error.get_or_insert_with(|| "waktu tunggu resolver habis".to_string());
+                break;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    if received == expected && final_count == expected {
+        if let Some(message) = last_error {
+            return BurstResult::AllFinal(message);
+        }
+    }
+    BurstResult::Failed(last_error)
+}
+
+fn resolve_youtube(agent: &ureq::Agent, base: &str, url: &str) -> Result<ResolvedMedia, String> {
+    let first = run_burst(
+        agent,
+        base,
+        url,
+        vec![None; YT_DIRECT_ATTEMPTS],
+        YT_DIRECT_PHASE_TIMEOUT,
+    );
+    let mut last_error = match first {
+        BurstResult::Success(media) => return Ok(media),
+        BurstResult::AllFinal(message) => return Err(message),
+        BurstResult::Failed(message) => message,
+    };
+
+    let candidates = resolver_proxy::select_candidates(agent);
+    if !candidates.is_empty() {
+        let proxy_specs = candidates
+            .into_iter()
+            .take(YT_PROXY_ATTEMPTS)
+            .map(Some)
+            .collect();
+        match run_burst(agent, base, url, proxy_specs, YT_PROXY_PHASE_TIMEOUT) {
+            BurstResult::Success(media) => return Ok(media),
+            BurstResult::AllFinal(message) => return Err(message),
+            BurstResult::Failed(message) => {
+                if message.is_some() {
+                    last_error = message;
+                }
+            }
+        }
+    }
+
+    std::thread::sleep(YT_RETRY_PAUSE);
+    match run_burst(
+        agent,
+        base,
+        url,
+        vec![None; YT_DIRECT_ATTEMPTS],
+        YT_DIRECT_PHASE_TIMEOUT,
+    ) {
+        BurstResult::Success(media) => Ok(media),
+        BurstResult::AllFinal(message) | BurstResult::Failed(Some(message)) => Err(message),
+        BurstResult::Failed(None) => {
+            Err(last_error.unwrap_or_else(|| "resolver YouTube gagal".to_string()))
+        }
+    }
+}
+
 pub fn resolve_media(agent: &ureq::Agent, url: &str) -> Result<ResolvedMedia, String> {
     let base = std::env::var("WA_MEDIA_RESOLVER_URL")
         .ok()
         .map(|s| s.trim().trim_end_matches('/').to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| RESOLVER_BASE_URL.to_string());
+
+    if resolver_proxy::url_is_youtube(url) {
+        return resolve_youtube(agent, &base, url);
+    }
 
     if !resolver_proxy::url_uses_proxy(url) {
         return resolve_once(agent, &base, url, None).map_err(|e| e.message());
