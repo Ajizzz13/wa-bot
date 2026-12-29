@@ -229,11 +229,14 @@ impl AttemptError {
     }
 }
 
-fn build_endpoint(base: &str, url: &str, proxy: Option<&str>) -> String {
+fn build_endpoint(base: &str, url: &str, proxy: Option<&str>, refresh: bool) -> String {
     let mut endpoint = format!("{base}/v1/resolve?url={}", percent_encode(url.trim()));
     if let Some(proxy) = proxy.filter(|p| !p.is_empty()) {
         endpoint.push_str("&proxy=");
         endpoint.push_str(&percent_encode(proxy));
+    }
+    if refresh {
+        endpoint.push_str("&refresh=1");
     }
     endpoint
 }
@@ -243,8 +246,9 @@ fn resolve_once(
     base: &str,
     url: &str,
     proxy: Option<&str>,
+    refresh: bool,
 ) -> Result<ResolvedMedia, AttemptError> {
-    let endpoint = build_endpoint(base, url, proxy);
+    let endpoint = build_endpoint(base, url, proxy, refresh);
     let mut resp = agent
         .get(&endpoint)
         .config()
@@ -317,6 +321,7 @@ fn spawn_burst(
     base: &str,
     url: &str,
     proxies: Vec<Option<String>>,
+    refresh: bool,
 ) -> (mpsc::Receiver<Result<ResolvedMedia, AttemptError>>, usize) {
     let (tx, rx) = mpsc::channel();
     let mut spawned = 0usize;
@@ -328,7 +333,7 @@ fn spawn_burst(
         let spawned_thread = std::thread::Builder::new()
             .name("yt-resolver".to_string())
             .spawn(move || {
-                let outcome = resolve_once(&agent, &base, &url, proxy.as_deref());
+                let outcome = resolve_once(&agent, &base, &url, proxy.as_deref(), refresh);
                 if let Some(proxy) = proxy.as_deref() {
                     match &outcome {
                         Ok(media) => observe_proxy_result(proxy, media),
@@ -351,8 +356,9 @@ fn run_burst(
     url: &str,
     proxies: Vec<Option<String>>,
     timeout: Duration,
+    refresh: bool,
 ) -> BurstResult {
-    let (rx, expected) = spawn_burst(agent, base, url, proxies);
+    let (rx, expected) = spawn_burst(agent, base, url, proxies, refresh);
     if expected == 0 {
         return BurstResult::Failed(None);
     }
@@ -393,13 +399,19 @@ fn run_burst(
     BurstResult::Failed(last_error)
 }
 
-fn resolve_youtube(agent: &ureq::Agent, base: &str, url: &str) -> Result<ResolvedMedia, String> {
+fn resolve_youtube(
+    agent: &ureq::Agent,
+    base: &str,
+    url: &str,
+    refresh: bool,
+) -> Result<ResolvedMedia, String> {
     let first = run_burst(
         agent,
         base,
         url,
         vec![None; YT_DIRECT_ATTEMPTS],
         YT_DIRECT_PHASE_TIMEOUT,
+        refresh,
     );
     let mut last_error = match first {
         BurstResult::Success(media) => return Ok(media),
@@ -414,7 +426,14 @@ fn resolve_youtube(agent: &ureq::Agent, base: &str, url: &str) -> Result<Resolve
             .take(YT_PROXY_ATTEMPTS)
             .map(Some)
             .collect();
-        match run_burst(agent, base, url, proxy_specs, YT_PROXY_PHASE_TIMEOUT) {
+        match run_burst(
+            agent,
+            base,
+            url,
+            proxy_specs,
+            YT_PROXY_PHASE_TIMEOUT,
+            refresh,
+        ) {
             BurstResult::Success(media) => return Ok(media),
             BurstResult::AllFinal(message) => return Err(message),
             BurstResult::Failed(message) => {
@@ -432,6 +451,7 @@ fn resolve_youtube(agent: &ureq::Agent, base: &str, url: &str) -> Result<Resolve
         url,
         vec![None; YT_DIRECT_ATTEMPTS],
         YT_DIRECT_PHASE_TIMEOUT,
+        refresh,
     ) {
         BurstResult::Success(media) => Ok(media),
         BurstResult::AllFinal(message) | BurstResult::Failed(Some(message)) => Err(message),
@@ -441,7 +461,11 @@ fn resolve_youtube(agent: &ureq::Agent, base: &str, url: &str) -> Result<Resolve
     }
 }
 
-pub fn resolve_media(agent: &ureq::Agent, url: &str) -> Result<ResolvedMedia, String> {
+fn resolve_media_inner(
+    agent: &ureq::Agent,
+    url: &str,
+    refresh: bool,
+) -> Result<ResolvedMedia, String> {
     let base = std::env::var("WA_MEDIA_RESOLVER_URL")
         .ok()
         .map(|s| s.trim().trim_end_matches('/').to_string())
@@ -449,16 +473,16 @@ pub fn resolve_media(agent: &ureq::Agent, url: &str) -> Result<ResolvedMedia, St
         .unwrap_or_else(|| RESOLVER_BASE_URL.to_string());
 
     if resolver_proxy::url_is_youtube(url) {
-        return resolve_youtube(agent, &base, url);
+        return resolve_youtube(agent, &base, url, refresh);
     }
 
     if !resolver_proxy::url_uses_proxy(url) {
-        return resolve_once(agent, &base, url, None).map_err(|e| e.message());
+        return resolve_once(agent, &base, url, None, refresh).map_err(|e| e.message());
     }
 
     let candidates = resolver_proxy::select_candidates(agent);
     for proxy in &candidates {
-        match resolve_once(agent, &base, url, Some(proxy)) {
+        match resolve_once(agent, &base, url, Some(proxy), refresh) {
             Ok(media) => {
                 observe_proxy_result(proxy, &media);
                 return Ok(media);
@@ -470,7 +494,16 @@ pub fn resolve_media(agent: &ureq::Agent, url: &str) -> Result<ResolvedMedia, St
         }
     }
 
-    resolve_once(agent, &base, url, None).map_err(|e| e.message())
+    resolve_once(agent, &base, url, None, refresh).map_err(|e| e.message())
+}
+
+pub fn resolve_media(agent: &ureq::Agent, url: &str) -> Result<ResolvedMedia, String> {
+    resolve_media_inner(agent, url, false)
+}
+
+/// Resolve ulang dengan `refresh=1` agar Worker melewati cache dan memberi URL media baru.
+pub fn resolve_media_refresh(agent: &ureq::Agent, url: &str) -> Result<ResolvedMedia, String> {
+    resolve_media_inner(agent, url, true)
 }
 
 #[cfg(test)]
@@ -538,12 +571,16 @@ mod tests {
         let base = "https://worker.example";
         let url = "https://vt.tiktok.com/ZSG7PxE17/";
         assert_eq!(
-            build_endpoint(base, url, None),
+            build_endpoint(base, url, None, false),
             "https://worker.example/v1/resolve?url=https%3A%2F%2Fvt.tiktok.com%2FZSG7PxE17%2F"
         );
         assert_eq!(
-            build_endpoint(base, url, Some("socks4://103.23.100.9:1080")),
+            build_endpoint(base, url, Some("socks4://103.23.100.9:1080"), false),
             "https://worker.example/v1/resolve?url=https%3A%2F%2Fvt.tiktok.com%2FZSG7PxE17%2F&proxy=socks4%3A%2F%2F103.23.100.9%3A1080"
+        );
+        assert_eq!(
+            build_endpoint(base, url, None, true),
+            "https://worker.example/v1/resolve?url=https%3A%2F%2Fvt.tiktok.com%2FZSG7PxE17%2F&refresh=1"
         );
     }
 

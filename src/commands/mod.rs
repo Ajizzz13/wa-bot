@@ -967,13 +967,14 @@ impl Drop for ChildProcessGuard {
     }
 }
 
-pub(crate) fn run_command_status_timeout(
+fn run_command_status_timeout_with_stderr(
     cmd: &mut std::process::Command,
     timeout: std::time::Duration,
+    stderr: std::process::Stdio,
 ) -> bool {
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+        .stderr(stderr);
     let Ok(child) = cmd.spawn() else {
         return false;
     };
@@ -1001,6 +1002,21 @@ pub(crate) fn run_command_status_timeout(
             }
         }
     }
+}
+
+pub(crate) fn run_command_status_timeout(
+    cmd: &mut std::process::Command,
+    timeout: std::time::Duration,
+) -> bool {
+    run_command_status_timeout_with_stderr(cmd, timeout, std::process::Stdio::null())
+}
+
+/// Sama seperti `run_command_status_timeout`, tetapi stderr anak diteruskan ke log bot.
+pub(crate) fn run_command_status_timeout_log_stderr(
+    cmd: &mut std::process::Command,
+    timeout: std::time::Duration,
+) -> bool {
+    run_command_status_timeout_with_stderr(cmd, timeout, std::process::Stdio::inherit())
 }
 
 pub(crate) fn run_command_stdout_timeout(

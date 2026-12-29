@@ -1,13 +1,13 @@
 use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use whatsapp_rust::bot::MessageContext;
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::wacore::download::MediaType;
 
-use super::resolver::{resolve_media, ResolvedItem, ResolvedMedia};
+use super::resolver::{resolve_media, resolve_media_refresh, ResolvedItem, ResolvedMedia};
 use super::{BotContext, BoxFut, Command, CommandResult};
 
 pub struct Youtube;
@@ -23,6 +23,14 @@ fn yt_tmp_path(tag: &str) -> PathBuf {
 }
 
 fn add_ffmpeg_headers(cmd: &mut StdCommand, headers: &[(String, String)]) {
+    cmd.args([
+        "-reconnect",
+        "1",
+        "-reconnect_streamed",
+        "1",
+        "-reconnect_delay_max",
+        "2",
+    ]);
     if let Some(ua) = headers
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
@@ -52,14 +60,21 @@ fn run_ffmpeg(
     max_bytes: u64,
     label: &str,
 ) -> Result<(), String> {
-    let ok = super::run_command_status_timeout(&mut cmd, Duration::from_secs(timeout_secs));
+    let started = Instant::now();
+    let ok =
+        super::run_command_status_timeout_log_stderr(&mut cmd, Duration::from_secs(timeout_secs));
     let len = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
     if !ok || len == 0 {
         let _ = std::fs::remove_file(out_path);
+        eprintln!(
+            "[YouTube] ffmpeg {label} gagal: ok={ok} elapsed={:.1}s size={len}",
+            started.elapsed().as_secs_f64()
+        );
         return Err(format!("ffmpeg gagal memproses {label} YouTube"));
     }
     if len > max_bytes {
         let _ = std::fs::remove_file(out_path);
+        eprintln!("[YouTube] ffmpeg {label} melebihi batas: {len} > {max_bytes}");
         return Err(format!(
             "ukuran {label} melebihi batas {} MB",
             max_bytes / (1024 * 1024)
@@ -106,11 +121,11 @@ pub fn download_audio_ffmpeg(audio: &ResolvedItem, out_path: &Path) -> Result<()
 }
 
 /// `items` dari resolver sudah terurut preferensi (resolusi tertinggi dulu).
-/// Pilih varian pertama yang ukurannya masih muat bersama audio di bawah batas WhatsApp.
-pub fn pick_video_item<'a>(
+/// Kembalikan varian video yang ukurannya masih muat bersama audio di bawah batas WhatsApp.
+fn pick_video_candidates<'a>(
     resolved: &'a ResolvedMedia,
     max_bytes: u64,
-) -> Result<&'a ResolvedItem, String> {
+) -> Result<Vec<&'a ResolvedItem>, String> {
     let audio_size = resolved.audio.as_ref().and_then(|a| a.size).unwrap_or(0);
     let margin: u64 = 512 * 1024;
     let budget = max_bytes.saturating_sub(audio_size).saturating_sub(margin);
@@ -119,21 +134,25 @@ pub fn pick_video_item<'a>(
         return Err("format video YouTube tidak tersedia".to_string());
     }
     let mut saw_sized = false;
+    let mut fits = Vec::new();
     for item in &videos {
         if let Some(size) = item.size {
             saw_sized = true;
             if size <= budget {
-                return Ok(item);
+                fits.push(*item);
             }
         }
     }
-    if !saw_sized {
-        return Ok(videos[0]);
+    if fits.is_empty() {
+        if !saw_sized {
+            return Ok(videos);
+        }
+        return Err(format!(
+            "ukuran video YouTube melebihi batas {} MB",
+            max_bytes / (1024 * 1024)
+        ));
     }
-    Err(format!(
-        "ukuran video YouTube melebihi batas {} MB",
-        max_bytes / (1024 * 1024)
-    ))
+    Ok(fits)
 }
 
 pub fn pick_audio_item(resolved: &ResolvedMedia) -> Result<&ResolvedItem, String> {
@@ -142,6 +161,66 @@ pub fn pick_audio_item(resolved: &ResolvedMedia) -> Result<&ResolvedItem, String
         .as_ref()
         .or_else(|| resolved.items.iter().find(|i| i.is_audio()))
         .ok_or_else(|| "audio YouTube tidak tersedia".to_string())
+}
+
+fn video_title(resolved: &ResolvedMedia, fallback: &str) -> String {
+    let title = resolved.title.trim();
+    if title.is_empty() {
+        fallback.to_string()
+    } else {
+        title.to_string()
+    }
+}
+
+fn try_download_video_resolution(resolved: &ResolvedMedia, out_path: &Path) -> Result<(), String> {
+    let candidates = pick_video_candidates(resolved, MAX_VIDEO_BYTES)?;
+    let audio = pick_audio_item(resolved)?;
+    let mut last_error = None;
+    for video in candidates.into_iter().take(2) {
+        if !video.is_hls() {
+            last_error = Some("resolver tidak mengembalikan stream HLS YouTube".to_string());
+            continue;
+        }
+        match download_video_ffmpeg(video, audio, out_path) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                eprintln!(
+                    "[YouTube] unduh video {} gagal: {err}",
+                    video.quality.as_deref().unwrap_or("?")
+                );
+                last_error = Some(err);
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| "resolver tidak mengembalikan stream HLS YouTube".to_string()))
+}
+
+fn resolve_and_download_video(agent: &ureq::Agent, url: &str) -> Result<(String, PathBuf), String> {
+    let out_path = yt_tmp_path("video.mp4");
+    let resolved = resolve_media(agent, url)?;
+    let title = video_title(&resolved, "YouTube Video");
+    match try_download_video_resolution(&resolved, &out_path) {
+        Ok(()) => return Ok((title, out_path)),
+        Err(first_err) => {
+            eprintln!("[YouTube] percobaan video gagal: {first_err}; refresh resolver");
+            match resolve_media_refresh(agent, url) {
+                Ok(fresh) => {
+                    let fresh_title = video_title(&fresh, "YouTube Video");
+                    match try_download_video_resolution(&fresh, &out_path) {
+                        Ok(()) => return Ok((fresh_title, out_path)),
+                        Err(err) => {
+                            eprintln!("[YouTube] percobaan video setelah refresh gagal: {err}");
+                            return Err(err);
+                        }
+                    }
+                }
+                Err(err) => {
+                    eprintln!("[YouTube] refresh resolver gagal: {err}");
+                    return Err(first_err);
+                }
+            }
+        }
+    }
 }
 
 impl Command for Youtube {
@@ -183,20 +262,7 @@ impl Command for Youtube {
             let url_owned = url.to_string();
             let (title, out_path) =
                 match tokio::task::spawn_blocking(move || -> Result<(String, PathBuf), String> {
-                    let resolved = resolve_media(&agent, &url_owned)?;
-                    let video = pick_video_item(&resolved, MAX_VIDEO_BYTES)?;
-                    let audio = pick_audio_item(&resolved)?;
-                    if !video.is_hls() {
-                        return Err("resolver tidak mengembalikan stream HLS YouTube".to_string());
-                    }
-                    let out_path = yt_tmp_path("video.mp4");
-                    download_video_ffmpeg(video, audio, &out_path)?;
-                    let title = if resolved.title.trim().is_empty() {
-                        "YouTube Video".to_string()
-                    } else {
-                        resolved.title
-                    };
-                    Ok((title, out_path))
+                    resolve_and_download_video(&agent, &url_owned)
                 })
                 .await
                 {
@@ -288,7 +354,7 @@ mod tests {
     }
 
     #[test]
-    fn picks_highest_video_that_fits_budget() {
+    fn returns_fitting_videos_in_preference_order() {
         let audio = item("audio", "aac-234", 0, 2_674_922);
         let media = resolved(
             vec![
@@ -297,8 +363,10 @@ mod tests {
             ],
             Some(audio),
         );
-        let picked = pick_video_item(&media, MAX_VIDEO_BYTES).expect("video");
-        assert_eq!(picked.quality.as_deref(), Some("1080p"));
+        let candidates = pick_video_candidates(&media, MAX_VIDEO_BYTES).expect("candidates");
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].quality.as_deref(), Some("1080p"));
+        assert_eq!(candidates[1].quality.as_deref(), Some("720p"));
     }
 
     #[test]
@@ -311,15 +379,16 @@ mod tests {
             ],
             Some(audio),
         );
-        let picked = pick_video_item(&media, MAX_VIDEO_BYTES).expect("video");
-        assert_eq!(picked.quality.as_deref(), Some("720p"));
+        let candidates = pick_video_candidates(&media, MAX_VIDEO_BYTES).expect("candidates");
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].quality.as_deref(), Some("720p"));
     }
 
     #[test]
     fn errors_when_no_video_fits_budget() {
         let audio = item("audio", "aac-234", 0, 2_674_922);
         let media = resolved(vec![item("video", "4k", 2160, 70_000_000)], Some(audio));
-        let err = pick_video_item(&media, MAX_VIDEO_BYTES).unwrap_err();
+        let err = pick_video_candidates(&media, MAX_VIDEO_BYTES).unwrap_err();
         assert!(err.contains("melebihi batas"));
     }
 
