@@ -281,9 +281,9 @@ fn observe_proxy_result(proxy: &str, media: &ResolvedMedia) {
     if media.cached {
         return;
     }
-    if media.via == "web:proxy" {
+    if media.via == "web:proxy" || media.via.ends_with(":proxy") {
         resolver_proxy::report_success(proxy);
-    } else if !media.via.starts_with("web:") {
+    } else if !media.via.starts_with("web:") && !media.via.starts_with("yt:") {
         // Direct web extraction was unavailable and the fallback API answered instead,
         // which means the Worker's proxy attempt failed for this proxy.
         resolver_proxy::report_failure(proxy);

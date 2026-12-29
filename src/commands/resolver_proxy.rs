@@ -197,7 +197,7 @@ fn pool() -> MutexGuard<'static, ProxyPool> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// True when the URL is a TikTok link whose Worker resolution can use the optional proxy path.
+/// True when the URL is TikTok/YouTube and its Worker resolution can use the optional proxy path.
 pub fn url_uses_proxy(url: &str) -> bool {
     let Some((_, rest)) = url.trim().split_once("://") else {
         return false;
@@ -213,9 +213,16 @@ pub fn url_uses_proxy(url: &str) -> bool {
     if host.is_empty() {
         return false;
     }
-    ["tiktok.com", "tiktokv.com", "tiktokv.us"]
-        .iter()
-        .any(|suffix| host == *suffix || host.ends_with(&format!(".{suffix}")))
+    [
+        "tiktok.com",
+        "tiktokv.com",
+        "tiktokv.us",
+        "youtube.com",
+        "youtu.be",
+        "youtube-nocookie.com",
+    ]
+    .iter()
+    .any(|suffix| host == *suffix || host.ends_with(&format!(".{suffix}")))
 }
 
 /// Choose up to `max_candidates` healthy proxies for the next resolver request.
@@ -451,12 +458,20 @@ mod tests {
     }
 
     #[test]
-    fn detects_tiktok_urls() {
+    fn detects_proxy_urls() {
         assert!(url_uses_proxy("https://www.tiktok.com/@a/video/1"));
         assert!(url_uses_proxy("https://vt.tiktok.com/ZSG7PxE17/"));
         assert!(url_uses_proxy("https://www.tiktokv.us/x"));
+        assert!(url_uses_proxy("https://youtu.be/-SEKt_0pdHM"));
+        assert!(url_uses_proxy(
+            "https://www.youtube.com/watch?v=-SEKt_0pdHM"
+        ));
+        assert!(url_uses_proxy(
+            "https://music.youtube.com/watch?v=-SEKt_0pdHM"
+        ));
         assert!(!url_uses_proxy("https://www.facebook.com/share/v/1/"));
         assert!(!url_uses_proxy("https://not-tiktok.com/x"));
+        assert!(!url_uses_proxy("https://notyoutube.com/x"));
         assert!(!url_uses_proxy("not a url"));
     }
 
