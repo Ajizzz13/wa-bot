@@ -10,6 +10,11 @@ pub struct ResolvedItem {
     pub kind: String,
     pub url: String,
     pub mime: String,
+    pub protocol: String,
+    pub quality: Option<String>,
+    pub width: Option<u64>,
+    pub height: Option<u64>,
+    pub size: Option<u64>,
     pub headers: Vec<(String, String)>,
 }
 
@@ -20,6 +25,14 @@ impl ResolvedItem {
 
     pub fn is_image(&self) -> bool {
         self.kind == "image"
+    }
+
+    pub fn is_audio(&self) -> bool {
+        self.kind == "audio"
+    }
+
+    pub fn is_hls(&self) -> bool {
+        self.protocol == "hls" || self.url.contains(".m3u8")
     }
 }
 
@@ -33,6 +46,7 @@ pub struct ResolvedMedia {
     pub author_username: Option<String>,
     pub cached: bool,
     pub items: Vec<ResolvedItem>,
+    pub audio: Option<ResolvedItem>,
 }
 
 fn percent_encode(input: &str) -> String {
@@ -46,6 +60,65 @@ fn percent_encode(input: &str) -> String {
         }
     }
     out
+}
+
+fn parse_resolved_item(raw: &Value, default_kind: &str) -> Option<ResolvedItem> {
+    let url = raw
+        .get("url")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if url.is_empty() {
+        return None;
+    }
+    let kind = raw
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or(default_kind)
+        .to_string();
+    let mime = raw
+        .get("mime")
+        .and_then(Value::as_str)
+        .unwrap_or(if kind == "image" {
+            "image/jpeg"
+        } else if kind == "audio" {
+            "audio/mp4"
+        } else {
+            "video/mp4"
+        })
+        .to_string();
+    let protocol = raw
+        .get("protocol")
+        .and_then(Value::as_str)
+        .unwrap_or("http")
+        .to_string();
+    let quality = raw
+        .get("quality")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let width = raw.get("width").and_then(Value::as_u64);
+    let height = raw.get("height").and_then(Value::as_u64);
+    let size = raw.get("size").and_then(Value::as_u64);
+    let mut headers = Vec::new();
+    if let Some(obj) = raw.get("headers").and_then(Value::as_object) {
+        for (name, value) in obj {
+            if let Some(text) = value.as_str() {
+                headers.push((name.clone(), text.to_string()));
+            }
+        }
+    }
+    Some(ResolvedItem {
+        kind,
+        url,
+        mime,
+        protocol,
+        quality,
+        width,
+        height,
+        size,
+        headers,
+    })
 }
 
 fn parse_resolve_response(val: &Value) -> Result<ResolvedMedia, String> {
@@ -104,49 +177,19 @@ fn parse_resolve_response(val: &Value) -> Result<ResolvedMedia, String> {
     let mut items = Vec::new();
     if let Some(list) = val.get("items").and_then(Value::as_array) {
         for raw in list {
-            let url = raw
-                .get("url")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            if url.is_empty() {
-                continue;
+            if let Some(item) = parse_resolved_item(raw, "video") {
+                items.push(item);
             }
-            let item_kind = raw
-                .get("type")
-                .and_then(Value::as_str)
-                .unwrap_or("video")
-                .to_string();
-            let mime = raw
-                .get("mime")
-                .and_then(Value::as_str)
-                .unwrap_or(if item_kind == "image" {
-                    "image/jpeg"
-                } else {
-                    "video/mp4"
-                })
-                .to_string();
-            let mut headers = Vec::new();
-            if let Some(obj) = raw.get("headers").and_then(Value::as_object) {
-                for (name, value) in obj {
-                    if let Some(text) = value.as_str() {
-                        headers.push((name.clone(), text.to_string()));
-                    }
-                }
-            }
-            items.push(ResolvedItem {
-                kind: item_kind,
-                url,
-                mime,
-                headers,
-            });
         }
     }
 
     if items.is_empty() {
         return Err("resolver tidak mengembalikan media".to_string());
     }
+
+    let audio = val
+        .get("audio")
+        .and_then(|raw| parse_resolved_item(raw, "audio"));
 
     let cached = val.get("cached").and_then(Value::as_bool).unwrap_or(false);
 
@@ -159,6 +202,7 @@ fn parse_resolve_response(val: &Value) -> Result<ResolvedMedia, String> {
         author_username,
         cached,
         items,
+        audio,
     })
 }
 
@@ -365,5 +409,53 @@ mod tests {
         let parsed = parse_resolve_response(&val).expect("valid cached response");
         assert!(parsed.cached);
         assert_eq!(parsed.via, "web:proxy");
+        assert!(parsed.audio.is_none());
+        assert_eq!(parsed.items[0].protocol, "http");
+    }
+
+    #[test]
+    fn parses_youtube_hls_contract() {
+        let val = serde_json::json!({
+            "v": 1,
+            "ok": true,
+            "platform": "youtube",
+            "id": "-SEKt_0pdHM",
+            "kind": "video",
+            "via": "yt:visionos",
+            "title": "NMIXX",
+            "items": [
+                {
+                    "type": "video",
+                    "url": "https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/270/index.m3u8",
+                    "mime": "video/mp4",
+                    "protocol": "hls",
+                    "quality": "1080p",
+                    "width": 1920,
+                    "height": 1080,
+                    "size": 39103318,
+                    "headers": { "User-Agent": "Safari" }
+                }
+            ],
+            "audio": {
+                "type": "audio",
+                "url": "https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/234/index.m3u8",
+                "mime": "audio/mp4",
+                "protocol": "hls",
+                "quality": "aac-234",
+                "size": 2674922,
+                "headers": { "User-Agent": "Safari" }
+            }
+        });
+        let parsed = parse_resolve_response(&val).expect("valid youtube response");
+        assert_eq!(parsed.platform, "youtube");
+        assert_eq!(parsed.items.len(), 1);
+        assert!(parsed.items[0].is_video());
+        assert!(parsed.items[0].is_hls());
+        assert_eq!(parsed.items[0].height, Some(1080));
+        assert_eq!(parsed.items[0].size, Some(39103318));
+        let audio = parsed.audio.expect("audio");
+        assert!(audio.is_audio());
+        assert!(audio.is_hls());
+        assert_eq!(audio.quality.as_deref(), Some("aac-234"));
     }
 }

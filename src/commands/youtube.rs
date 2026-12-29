@@ -1,260 +1,147 @@
-use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::process::Command as StdCommand;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
 use whatsapp_rust::bot::MessageContext;
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::wacore::download::MediaType;
 
+use super::resolver::{resolve_media, ResolvedItem, ResolvedMedia};
 use super::{BotContext, BoxFut, Command, CommandResult};
 
 pub struct Youtube;
 
-pub const ANDROID_UA: &str = "com.google.android.youtube/21.26.364 (Linux; U; Android 11) gzip";
-pub const IOS_UA: &str = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
+static YT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
 pub const MAX_VIDEO_BYTES: u64 = 60 * 1024 * 1024; // 60 MB batas WhatsApp
 pub const MAX_AUDIO_BYTES: u64 = 30 * 1024 * 1024; // 30 MB batas audio
 
-pub struct ResolvedYtStream {
-    pub title: String,
-    pub url: String,
-    pub mime: String,
-    pub user_agent: &'static str,
-    pub is_audio_only: bool,
+fn yt_tmp_path(tag: &str) -> PathBuf {
+    let seq = YT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("wabot_yt_{tag}_{}_{seq}", std::process::id()))
 }
 
-pub fn extract_video_id(url: &str) -> Option<String> {
-    let url = url.trim();
-    if let Some(idx) = url.find("v=") {
-        let rest = &url[idx + 2..];
-        let id = rest.split('&').next().unwrap_or(rest);
-        let id = id.split('#').next().unwrap_or(id);
-        if id.len() == 11 {
-            return Some(id.to_string());
-        }
+fn add_ffmpeg_headers(cmd: &mut StdCommand, headers: &[(String, String)]) {
+    if let Some(ua) = headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+        .map(|(_, value)| value.as_str())
+    {
+        cmd.arg("-user_agent").arg(ua);
     }
-
-    for prefix in &["/shorts/", "/embed/", "/v/", "youtu.be/"] {
-        if let Some(idx) = url.find(prefix) {
-            let rest = &url[idx + prefix.len()..];
-            let id = rest.split('?').next().unwrap_or(rest);
-            let id = id.split('&').next().unwrap_or(id);
-            let id = id.split('#').next().unwrap_or(id);
-            let id = id.split('/').next().unwrap_or(id);
-            if id.len() == 11 {
-                return Some(id.to_string());
-            }
-        }
-    }
-    None
-}
-
-fn fetch_innertube_android(agent: &ureq::Agent, video_id: &str) -> Result<(String, Value), String> {
-    let payload = serde_json::json!({
-        "videoId": video_id,
-        "context": {
-            "client": {
-                "clientName": "ANDROID",
-                "clientVersion": "21.26.364",
-                "androidSdkVersion": 30,
-                "userAgent": ANDROID_UA,
-                "osName": "Android",
-                "osVersion": "11"
-            }
-        }
-    });
-    let payload_str = payload.to_string();
-
-    let mut resp = agent
-        .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
-        .header("Content-Type", "application/json")
-        .header("User-Agent", ANDROID_UA)
-        .send(&payload_str)
-        .map_err(|e| format!("request InnerTube gagal: {e}"))?;
-
-    let body_str = resp
-        .body_mut()
-        .with_config()
-        .limit(4 * 1024 * 1024)
-        .read_to_string()
-        .map_err(|e| format!("gagal membaca respons InnerTube: {e}"))?;
-
-    let json_val: Value =
-        serde_json::from_str(&body_str).map_err(|e| format!("JSON parse error: {e}"))?;
-
-    let playability = json_val.get("playabilityStatus");
-    let status = playability
-        .and_then(|p| p.get("status"))
-        .and_then(|s| s.as_str())
-        .unwrap_or("UNKNOWN");
-
-    if status != "OK" {
-        let reason = playability
-            .and_then(|p| p.get("reason"))
-            .and_then(|r| r.as_str())
-            .unwrap_or("video tidak dapat diputar");
-        return Err(format!("{status}: {reason}"));
-    }
-
-    let title = json_val
-        .get("videoDetails")
-        .and_then(|v| v.get("title"))
-        .and_then(|t| t.as_str())
-        .unwrap_or("YouTube Video")
-        .to_string();
-
-    Ok((title, json_val))
-}
-
-fn fetch_innertube_ios(agent: &ureq::Agent, video_id: &str) -> Result<(String, Value), String> {
-    let payload = serde_json::json!({
-        "videoId": video_id,
-        "context": {
-            "client": {
-                "clientName": "IOS",
-                "clientVersion": "20.10.4",
-                "deviceModel": "iPhone16,2",
-                "osName": "iPhone",
-                "osVersion": "18.3.2.22D82"
-            }
-        }
-    });
-    let payload_str = payload.to_string();
-
-    let mut resp = agent
-        .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
-        .header("Content-Type", "application/json")
-        .header("User-Agent", IOS_UA)
-        .send(&payload_str)
-        .map_err(|e| format!("request InnerTube iOS gagal: {e}"))?;
-
-    let body_str = resp
-        .body_mut()
-        .with_config()
-        .limit(4 * 1024 * 1024)
-        .read_to_string()
-        .map_err(|e| format!("gagal membaca respons InnerTube iOS: {e}"))?;
-
-    let json_val: Value =
-        serde_json::from_str(&body_str).map_err(|e| format!("JSON parse error: {e}"))?;
-
-    let playability = json_val.get("playabilityStatus");
-    let status = playability
-        .and_then(|p| p.get("status"))
-        .and_then(|s| s.as_str())
-        .unwrap_or("UNKNOWN");
-
-    if status != "OK" {
-        let reason = playability
-            .and_then(|p| p.get("reason"))
-            .and_then(|r| r.as_str())
-            .unwrap_or("video tidak dapat diputar");
-        return Err(format!("{status}: {reason}"));
-    }
-
-    let title = json_val
-        .get("videoDetails")
-        .and_then(|v| v.get("title"))
-        .and_then(|t| t.as_str())
-        .unwrap_or("YouTube Audio")
-        .to_string();
-
-    Ok((title, json_val))
-}
-
-pub fn resolve_video_stream(agent: &ureq::Agent, video_id: &str) -> Result<ResolvedYtStream, String> {
-    let (title, json_val) = fetch_innertube_android(agent, video_id)?;
-
-    let formats = json_val
-        .get("streamingData")
-        .and_then(|s| s.get("formats"))
-        .and_then(|f| f.as_array())
-        .ok_or_else(|| "tidak ada format stream langsung".to_string())?;
-
-    let mut stream_url: Option<String> = None;
-    for fmt in formats {
-        let mime = fmt.get("mimeType").and_then(|m| m.as_str()).unwrap_or("");
-        if mime.contains("mp4") {
-            if let Some(u) = fmt.get("url").and_then(|u| u.as_str()) {
-                stream_url = Some(u.to_string());
-                break;
-            }
-        }
-    }
-    if stream_url.is_none() {
-        for fmt in formats {
-            if let Some(u) = fmt.get("url").and_then(|u| u.as_str()) {
-                stream_url = Some(u.to_string());
-                break;
-            }
-        }
-    }
-
-    let url = stream_url.ok_or_else(|| "format tidak memiliki URL direct".to_string())?;
-    Ok(ResolvedYtStream {
-        title,
-        url,
-        mime: "video/mp4".to_string(),
-        user_agent: ANDROID_UA,
-        is_audio_only: false,
-    })
-}
-
-/// Pilih URL stream audio-only terbaik dari `adaptiveFormats`.
-/// Prioritas: `audio/mp4` (AAC) dengan bitrate terbaik, lalu `audio/webm` (Opus).
-pub fn pick_best_audio_stream(json_val: &Value) -> Option<(String, String)> {
-    let adaptive = json_val
-        .get("streamingData")?
-        .get("adaptiveFormats")?
-        .as_array()?;
-
-    let mut best_mp4: Option<(u64, String)> = None;
-    let mut best_other: Option<(u64, String, String)> = None;
-
-    for fmt in adaptive {
-        let mime = fmt.get("mimeType").and_then(|m| m.as_str()).unwrap_or("");
-        if !mime.starts_with("audio/") {
+    let mut extra = String::new();
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("user-agent") {
             continue;
         }
-        let Some(url) = fmt.get("url").and_then(|u| u.as_str()).filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        let bitrate = fmt
-            .get("averageBitrate")
-            .or_else(|| fmt.get("bitrate"))
-            .and_then(|b| b.as_u64())
-            .unwrap_or(0);
-
-        if mime.starts_with("audio/mp4") {
-            if best_mp4.as_ref().is_none_or(|(b, _)| bitrate > *b) {
-                best_mp4 = Some((bitrate, url.to_string()));
-            }
-        } else {
-            let base_mime = mime.split(';').next().unwrap_or("audio/webm").to_string();
-            if best_other.as_ref().is_none_or(|(b, _, _)| bitrate > *b) {
-                best_other = Some((bitrate, url.to_string(), base_mime));
-            }
-        }
+        extra.push_str(name);
+        extra.push_str(": ");
+        extra.push_str(value);
+        extra.push_str("\r\n");
     }
-
-    if let Some((_, url)) = best_mp4 {
-        return Some((url, "audio/mp4".to_string()));
+    if !extra.is_empty() {
+        cmd.arg("-headers").arg(extra);
     }
-    best_other.map(|(_, url, mime)| (url, mime))
 }
 
-/// Resolve stream audio-only terbaik (prioritas iOS adaptiveFormats audio/mp4, fallback Android muxed MP4).
-pub fn resolve_audio_stream(agent: &ureq::Agent, video_id: &str) -> Result<ResolvedYtStream, String> {
-    if let Ok((title, json_val)) = fetch_innertube_ios(agent, video_id) {
-        if let Some((url, mime)) = pick_best_audio_stream(&json_val) {
-            return Ok(ResolvedYtStream {
-                title,
-                url,
-                mime,
-                user_agent: IOS_UA,
-                is_audio_only: true,
-            });
+fn run_ffmpeg(
+    mut cmd: StdCommand,
+    timeout_secs: u64,
+    out_path: &Path,
+    max_bytes: u64,
+    label: &str,
+) -> Result<(), String> {
+    let ok = super::run_command_status_timeout(&mut cmd, Duration::from_secs(timeout_secs));
+    let len = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
+    if !ok || len == 0 {
+        let _ = std::fs::remove_file(out_path);
+        return Err(format!("ffmpeg gagal memproses {label} YouTube"));
+    }
+    if len > max_bytes {
+        let _ = std::fs::remove_file(out_path);
+        return Err(format!(
+            "ukuran {label} melebihi batas {} MB",
+            max_bytes / (1024 * 1024)
+        ));
+    }
+    Ok(())
+}
+
+/// Unduh playlist HLS video + audio lalu remux ke MP4 (stream copy, tanpa transcoding).
+pub fn download_video_ffmpeg(
+    video: &ResolvedItem,
+    audio: &ResolvedItem,
+    out_path: &Path,
+) -> Result<(), String> {
+    let mut cmd = StdCommand::new("ffmpeg");
+    cmd.args(["-y", "-loglevel", "error", "-nostdin"]);
+    add_ffmpeg_headers(&mut cmd, &video.headers);
+    cmd.arg("-i").arg(&video.url);
+    add_ffmpeg_headers(&mut cmd, &audio.headers);
+    cmd.arg("-i").arg(&audio.url);
+    cmd.args([
+        "-map",
+        "0:v:0",
+        "-map",
+        "1:a:0",
+        "-c",
+        "copy",
+        "-movflags",
+        "+faststart",
+    ]);
+    cmd.arg(out_path);
+    run_ffmpeg(cmd, 180, out_path, MAX_VIDEO_BYTES, "video")
+}
+
+/// Unduh playlist HLS audio lalu simpan sebagai M4A (AAC stream copy, tanpa transcoding).
+pub fn download_audio_ffmpeg(audio: &ResolvedItem, out_path: &Path) -> Result<(), String> {
+    let mut cmd = StdCommand::new("ffmpeg");
+    cmd.args(["-y", "-loglevel", "error", "-nostdin"]);
+    add_ffmpeg_headers(&mut cmd, &audio.headers);
+    cmd.arg("-i").arg(&audio.url);
+    cmd.args(["-vn", "-c:a", "copy", "-movflags", "+faststart"]);
+    cmd.arg(out_path);
+    run_ffmpeg(cmd, 120, out_path, MAX_AUDIO_BYTES, "audio")
+}
+
+/// `items` dari resolver sudah terurut preferensi (resolusi tertinggi dulu).
+/// Pilih varian pertama yang ukurannya masih muat bersama audio di bawah batas WhatsApp.
+pub fn pick_video_item<'a>(
+    resolved: &'a ResolvedMedia,
+    max_bytes: u64,
+) -> Result<&'a ResolvedItem, String> {
+    let audio_size = resolved.audio.as_ref().and_then(|a| a.size).unwrap_or(0);
+    let margin: u64 = 512 * 1024;
+    let budget = max_bytes.saturating_sub(audio_size).saturating_sub(margin);
+    let videos: Vec<&ResolvedItem> = resolved.items.iter().filter(|i| i.is_video()).collect();
+    if videos.is_empty() {
+        return Err("format video YouTube tidak tersedia".to_string());
+    }
+    let mut saw_sized = false;
+    for item in &videos {
+        if let Some(size) = item.size {
+            saw_sized = true;
+            if size <= budget {
+                return Ok(item);
+            }
         }
     }
+    if !saw_sized {
+        return Ok(videos[0]);
+    }
+    Err(format!(
+        "ukuran video YouTube melebihi batas {} MB",
+        max_bytes / (1024 * 1024)
+    ))
+}
 
-    resolve_video_stream(agent, video_id)
+pub fn pick_audio_item(resolved: &ResolvedMedia) -> Result<&ResolvedItem, String> {
+    resolved
+        .audio
+        .as_ref()
+        .or_else(|| resolved.items.iter().find(|i| i.is_audio()))
+        .ok_or_else(|| "audio YouTube tidak tersedia".to_string())
 }
 
 impl Command for Youtube {
@@ -283,14 +170,6 @@ impl Command for Youtube {
                 return Ok(());
             }
 
-            let video_id = match extract_video_id(url) {
-                Some(id) => id,
-                None => {
-                    ctx.reply_quoting("Tidak dapat membaca ID video dari link YouTube.").await?;
-                    return Ok(());
-                }
-            };
-
             let _ = ctx.react("⏳").await;
             let _media_permit = bot
                 .media_permits
@@ -301,37 +180,52 @@ impl Command for Youtube {
             let _media_heap = super::MediaHeapGuard;
 
             let agent = bot.http.clone();
-            let vid_owned = video_id.clone();
-            let resolved = match tokio::task::spawn_blocking(move || {
-                resolve_video_stream(&agent, &vid_owned)
-            })
-            .await
-            {
-                Ok(Ok(r)) => r,
-                Ok(Err(e)) => {
-                    ctx.reply_quoting(format!("Gagal mengekstrak video: {e}")).await?;
-                    return Ok(());
-                }
-                Err(e) => {
-                    ctx.reply_quoting(format!("Gagal memproses video: {e}")).await?;
-                    return Ok(());
-                }
-            };
+            let url_owned = url.to_string();
+            let (title, out_path) =
+                match tokio::task::spawn_blocking(move || -> Result<(String, PathBuf), String> {
+                    let resolved = resolve_media(&agent, &url_owned)?;
+                    let video = pick_video_item(&resolved, MAX_VIDEO_BYTES)?;
+                    let audio = pick_audio_item(&resolved)?;
+                    if !video.is_hls() {
+                        return Err("resolver tidak mengembalikan stream HLS YouTube".to_string());
+                    }
+                    let out_path = yt_tmp_path("video.mp4");
+                    download_video_ffmpeg(video, audio, &out_path)?;
+                    let title = if resolved.title.trim().is_empty() {
+                        "YouTube Video".to_string()
+                    } else {
+                        resolved.title
+                    };
+                    Ok((title, out_path))
+                })
+                .await
+                {
+                    Ok(Ok(res)) => res,
+                    Ok(Err(e)) => {
+                        ctx.reply_quoting(format!("Gagal mengekstrak video: {e}"))
+                            .await?;
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        ctx.reply_quoting(format!("Gagal memproses video: {e}"))
+                            .await?;
+                        return Ok(());
+                    }
+                };
 
-            let upload = match super::stream_download_and_upload(
+            let upload = match super::stream_file_and_upload(
                 &ctx.client,
-                bot.http.clone(),
-                resolved.url,
-                resolved.user_agent,
-                Vec::new(),
+                out_path,
                 MAX_VIDEO_BYTES,
                 MediaType::Video,
+                true,
             )
             .await
             {
                 Ok(u) => u,
                 Err(e) => {
-                    ctx.reply_quoting(format!("Gagal mengunduh video: {e}")).await?;
+                    ctx.reply_quoting(format!("Gagal mengunggah video: {e}"))
+                        .await?;
                     return Ok(());
                 }
             };
@@ -345,7 +239,7 @@ impl Command for Youtube {
             video.file_length = Some(upload.file_length);
             video.media_key_timestamp = Some(upload.media_key_timestamp);
             video.mimetype = Some("video/mp4".to_string());
-            video.caption = Some(format!("*{}*", resolved.title));
+            video.caption = Some(format!("*{}*", title));
 
             let mut message = wa::Message::default();
             message.video_message = MessageField::some(video);
@@ -361,19 +255,80 @@ impl Command for Youtube {
 mod tests {
     use super::*;
 
+    fn item(kind: &str, quality: &str, height: u64, size: u64) -> ResolvedItem {
+        ResolvedItem {
+            kind: kind.to_string(),
+            url: format!("https://manifest.googlevideo.com/{quality}/index.m3u8"),
+            mime: if kind == "audio" {
+                "audio/mp4".to_string()
+            } else {
+                "video/mp4".to_string()
+            },
+            protocol: "hls".to_string(),
+            quality: Some(quality.to_string()),
+            width: None,
+            height: if kind == "video" { Some(height) } else { None },
+            size: Some(size),
+            headers: vec![("User-Agent".to_string(), "Safari".to_string())],
+        }
+    }
+
+    fn resolved(videos: Vec<ResolvedItem>, audio: Option<ResolvedItem>) -> ResolvedMedia {
+        ResolvedMedia {
+            platform: "youtube".to_string(),
+            id: "-SEKt_0pdHM".to_string(),
+            kind: "video".to_string(),
+            via: "yt:visionos".to_string(),
+            title: "judul".to_string(),
+            author_username: None,
+            cached: false,
+            items: videos,
+            audio,
+        }
+    }
+
     #[test]
-    fn picks_audio_only_adaptive_stream() {
-        let json = serde_json::json!({
-            "streamingData": {
-                "adaptiveFormats": [
-                    { "mimeType": "video/mp4; codecs=\"avc1\"", "bitrate": 2000000, "url": "https://video.example/v.mp4" },
-                    { "mimeType": "audio/webm; codecs=\"opus\"", "averageBitrate": 160000, "url": "https://audio.example/a.webm" },
-                    { "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "averageBitrate": 128000, "url": "https://audio.example/a.m4a" }
-                ]
-            }
-        });
-        let (url, mime) = pick_best_audio_stream(&json).expect("audio stream");
-        assert_eq!(url, "https://audio.example/a.m4a");
-        assert_eq!(mime, "audio/mp4");
+    fn picks_highest_video_that_fits_budget() {
+        let audio = item("audio", "aac-234", 0, 2_674_922);
+        let media = resolved(
+            vec![
+                item("video", "1080p", 1080, 39_103_318),
+                item("video", "720p", 720, 16_149_203),
+            ],
+            Some(audio),
+        );
+        let picked = pick_video_item(&media, MAX_VIDEO_BYTES).expect("video");
+        assert_eq!(picked.quality.as_deref(), Some("1080p"));
+    }
+
+    #[test]
+    fn drops_to_lower_video_when_high_res_exceeds_budget() {
+        let audio = item("audio", "aac-234", 0, 2_674_922);
+        let media = resolved(
+            vec![
+                item("video", "1080p", 1080, 70_000_000),
+                item("video", "720p", 720, 16_149_203),
+            ],
+            Some(audio),
+        );
+        let picked = pick_video_item(&media, MAX_VIDEO_BYTES).expect("video");
+        assert_eq!(picked.quality.as_deref(), Some("720p"));
+    }
+
+    #[test]
+    fn errors_when_no_video_fits_budget() {
+        let audio = item("audio", "aac-234", 0, 2_674_922);
+        let media = resolved(vec![item("video", "4k", 2160, 70_000_000)], Some(audio));
+        let err = pick_video_item(&media, MAX_VIDEO_BYTES).unwrap_err();
+        assert!(err.contains("melebihi batas"));
+    }
+
+    #[test]
+    fn picks_audio_rendition() {
+        let audio = item("audio", "aac-234", 0, 2_674_922);
+        let media = resolved(vec![item("video", "720p", 720, 16_149_203)], Some(audio));
+        let picked = pick_audio_item(&media).expect("audio");
+        assert_eq!(picked.quality.as_deref(), Some("aac-234"));
+        assert!(picked.is_hls());
     }
 }
